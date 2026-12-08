@@ -1,0 +1,3920 @@
+name: Build SocialHQ Android APK
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Generate Complete SocialHQ Android & Backend Project
+        run: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          PROJECT_DIR="SocialHQ"
+          echo "Creating SocialHQ project directory structure in ./${PROJECT_DIR}..."
+
+          mkdir -p "${PROJECT_DIR}/.github/workflows"
+          mkdir -p "${PROJECT_DIR}/backend/migrations"
+          mkdir -p "${PROJECT_DIR}/backend/src/middleware"
+          mkdir -p "${PROJECT_DIR}/backend/src/services"
+          mkdir -p "${PROJECT_DIR}/backend/src/routes"
+          mkdir -p "${PROJECT_DIR}/backend/public/portal"
+          mkdir -p "${PROJECT_DIR}/android/app/src/main/res/values"
+          mkdir -p "${PROJECT_DIR}/android/app/src/main/res/drawable"
+          mkdir -p "${PROJECT_DIR}/android/app/src/main/res/menu"
+          mkdir -p "${PROJECT_DIR}/android/app/src/main/res/layout"
+          mkdir -p "${PROJECT_DIR}/android/app/src/main/java/com/socialhq/app/data"
+          mkdir -p "${PROJECT_DIR}/android/app/src/main/java/com/socialhq/app/ui"
+
+          cd "${PROJECT_DIR}"
+
+          # ==============================================================================
+          # 1. GITHUB ACTIONS APK BUILD WORKFLOW
+          # ==============================================================================
+          cat << 'EOF' > .github/workflows/build-apk.yml
+          name: Build SocialHQ Android APK
+
+          on:
+            push:
+              branches: [ "main" ]
+            workflow_dispatch:
+
+          jobs:
+            build-android-apk:
+              runs-on: ubuntu-latest
+
+              steps:
+                - name: Checkout Repository
+                  uses: actions/checkout@v4
+
+                - name: Set up JDK 17
+                  uses: actions/setup-java@v4
+                  with:
+                    java-version: '17'
+                    distribution: 'temurin'
+
+                - name: Setup Android SDK
+                  uses: android-actions/setup-android@v3
+
+                - name: Setup Gradle 8.7
+                  uses: gradle/actions/setup-gradle@v3
+                  with:
+                    gradle-version: '8.7'
+
+                - name: Generate Release Keystore if not provided
+                  working-directory: android
+                  run: |
+                    if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+                      keytool -genkeypair -v \
+                        -keystore release.keystore \
+                        -alias socialhq \
+                        -keyalg RSA -keysize 2048 -validity 10000 \
+                        -storepass socialhq_release_pass \
+                        -keypass socialhq_release_pass \
+                        -dname "CN=SocialHQ, OU=Engineering, O=SocialHQ, L=Austin, S=TX, C=US"
+                      echo "ANDROID_KEYSTORE_PATH=$(pwd)/release.keystore" >> $GITHUB_ENV
+                      echo "ANDROID_KEYSTORE_PASSWORD=socialhq_release_pass" >> $GITHUB_ENV
+                      echo "ANDROID_KEY_ALIAS=socialhq" >> $GITHUB_ENV
+                      echo "ANDROID_KEY_PASSWORD=socialhq_release_pass" >> $GITHUB_ENV
+                    fi
+
+                - name: Compile & Sign Release APK
+                  working-directory: android
+                  run: |
+                    gradle assembleRelease
+                    cp app/build/outputs/apk/release/app-release.apk SocialHQ.apk
+
+                - name: Upload Installable SocialHQ.apk Artifact
+                  uses: actions/upload-artifact@v4
+                  with:
+                    name: SocialHQ-APK
+                    path: android/SocialHQ.apk
+          EOF
+
+          # ==============================================================================
+          # 2. DATABASE MIGRATIONS
+          # ==============================================================================
+          cat << 'EOF' > backend/migrations/001_initial_schema.sql
+          CREATE EXTENSION IF NOT EXISTS "pgcrypto";
+
+          CREATE TABLE users (
+              id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+              email VARCHAR(255) UNIQUE NOT NULL,
+              phone VARCHAR(32) UNIQUE,
+              password_hash TEXT NOT NULL,
+              display_name VARCHAR(100) NOT NULL,
+              account_type VARCHAR(20) NOT NULL CHECK (account_type IN ('OWNER', 'MANAGER')),
+              email_verified BOOLEAN DEFAULT FALSE,
+              phone_verified BOOLEAN DEFAULT FALSE,
+              verification_code VARCHAR(12),
+              verification_expires_at TIMESTAMPTZ,
+              created_at TIMESTAMPTZ DEFAULT NOW()
+          );
+
+          CREATE TABLE user_sessions (
+              id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+              user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+              token_jti VARCHAR(128) UNIQUE NOT NULL,
+              user_agent TEXT,
+              ip_address VARCHAR(45),
+              revoked BOOLEAN DEFAULT FALSE,
+              expires_at TIMESTAMPTZ NOT NULL,
+              created_at TIMESTAMPTZ DEFAULT NOW()
+          );
+
+          CREATE TABLE social_accounts (
+              id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+              owner_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+              platform VARCHAR(32) NOT NULL CHECK (platform IN (
+                  'INSTAGRAM', 'TIKTOK', 'YOUTUBE', 'FACEBOOK',
+                  'SNAPCHAT', 'X', 'TWITCH', 'DISCORD', 'LINKEDIN'
+              )),
+              platform_account_id VARCHAR(128) NOT NULL,
+              handle VARCHAR(128) NOT NULL,
+              avatar_url TEXT,
+              encrypted_access_token TEXT NOT NULL,
+              encrypted_refresh_token TEXT,
+              token_expires_at TIMESTAMPTZ,
+              scopes TEXT[] NOT NULL DEFAULT '{}',
+              capabilities JSONB NOT NULL DEFAULT '{}'::jsonb,
+              metrics_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
+              status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'EXPIRED', 'DISCONNECTED')),
+              connected_at TIMESTAMPTZ DEFAULT NOW(),
+              UNIQUE(owner_id, platform, platform_account_id)
+          );
+
+          CREATE TABLE invitations (
+              id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+              owner_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+              recipient_contact VARCHAR(255) NOT NULL,
+              delivery_channel VARCHAR(10) NOT NULL CHECK (delivery_channel IN ('EMAIL', 'SMS')),
+              referral_code VARCHAR(16) UNIQUE NOT NULL,
+              invite_token_hash VARCHAR(128) UNIQUE NOT NULL,
+              proposed_role VARCHAR(20) NOT NULL CHECK (proposed_role IN ('ADMIN', 'MANAGER', 'VIEWER')),
+              assigned_account_ids UUID[] NOT NULL DEFAULT '{}',
+              status VARCHAR(24) NOT NULL DEFAULT 'PENDING_RECIPIENT' CHECK (status IN (
+                  'PENDING_RECIPIENT',
+                  'DECLINED',
+                  'PENDING_OWNER_APPROVAL',
+                  'APPROVED',
+                  'REJECTED',
+                  'EXPIRED'
+              )),
+              accepted_by_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+              token_used BOOLEAN NOT NULL DEFAULT FALSE,
+              expires_at TIMESTAMPTZ NOT NULL,
+              created_at TIMESTAMPTZ DEFAULT NOW()
+          );
+
+          CREATE TABLE team_memberships (
+              id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+              owner_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+              manager_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+              role VARCHAR(20) NOT NULL CHECK (role IN ('ADMIN', 'MANAGER', 'VIEWER')),
+              assigned_account_ids UUID[] NOT NULL DEFAULT '{}',
+              security_warning_acknowledged BOOLEAN NOT NULL DEFAULT FALSE,
+              status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'REVOKED')),
+              approved_at TIMESTAMPTZ DEFAULT NOW(),
+              UNIQUE(owner_id, manager_id)
+          );
+
+          CREATE TABLE audit_logs (
+              id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+              owner_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+              actor_id UUID REFERENCES users(id) ON DELETE SET NULL,
+              actor_label VARCHAR(150) NOT NULL,
+              action VARCHAR(64) NOT NULL,
+              target_resource VARCHAR(150),
+              metadata JSONB DEFAULT '{}'::jsonb,
+              ip_address VARCHAR(45),
+              created_at TIMESTAMPTZ DEFAULT NOW()
+          );
+
+          CREATE TABLE notifications (
+              id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+              user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+              title VARCHAR(150) NOT NULL,
+              body TEXT NOT NULL,
+              is_read BOOLEAN DEFAULT FALSE,
+              created_at TIMESTAMPTZ DEFAULT NOW()
+          );
+
+          CREATE INDEX idx_social_owner ON social_accounts(owner_id);
+          CREATE INDEX idx_invitations_owner ON invitations(owner_id);
+          CREATE INDEX idx_invitations_code ON invitations(referral_code);
+          CREATE INDEX idx_memberships_owner ON team_memberships(owner_id);
+          CREATE INDEX idx_memberships_manager ON team_memberships(manager_id);
+          CREATE INDEX idx_logs_owner ON audit_logs(owner_id, created_at DESC);
+          EOF
+
+          # ==============================================================================
+          # 3. BACKEND SOURCE FILES (NODE.JS + EXPRESS + POSTGRESQL)
+          # ==============================================================================
+          cat << 'EOF' > backend/package.json
+          {
+            "name": "socialhq-backend",
+            "version": "1.0.0",
+            "description": "SocialHQ Backend API & Browser Manager Portal",
+            "main": "src/server.js",
+            "scripts": {
+              "start": "node src/server.js",
+              "migrate": "psql $DATABASE_URL -f migrations/001_initial_schema.sql"
+            },
+            "dependencies": {
+              "bcryptjs": "^2.4.3",
+              "cors": "^2.8.5",
+              "dotenv": "^16.4.5",
+              "express": "^4.19.2",
+              "express-rate-limit": "^7.4.0",
+              "helmet": "^7.1.0",
+              "jsonwebtoken": "^9.0.2",
+              "nodemailer": "^6.9.14",
+              "pg": "^8.12.0",
+              "twilio": "^5.2.3",
+              "uuid": "^10.0.0"
+            }
+          }
+          EOF
+
+          cat << 'EOF' > backend/.env.example
+          PORT=4000
+          APP_BASE_URL=https://api.socialhq.example.com
+          DATABASE_URL=postgres://socialhq:strongpassword@localhost:5432/socialhq
+          JWT_SECRET=replace_with_64_char_random_hex_secret
+          TOKEN_ENCRYPTION_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+
+          SMTP_HOST=smtp.sendgrid.net
+          SMTP_PORT=587
+          SMTP_USER=apikey
+          SMTP_PASS=your_smtp_password
+          EMAIL_FROM="SocialHQ Security <no-reply@socialhq.example.com>"
+
+          TWILIO_ACCOUNT_SID=
+          TWILIO_AUTH_TOKEN=
+          TWILIO_PHONE_NUMBER=
+
+          INSTAGRAM_CLIENT_ID=
+          INSTAGRAM_CLIENT_SECRET=
+          TIKTOK_CLIENT_KEY=
+          TIKTOK_CLIENT_SECRET=
+          YOUTUBE_CLIENT_ID=
+          YOUTUBE_CLIENT_SECRET=
+          FACEBOOK_APP_ID=
+          FACEBOOK_APP_SECRET=
+          SNAPCHAT_CLIENT_ID=
+          SNAPCHAT_CLIENT_SECRET=
+          X_CLIENT_ID=
+          X_CLIENT_SECRET=
+          TWITCH_CLIENT_ID=
+          TWITCH_CLIENT_SECRET=
+          DISCORD_CLIENT_ID=
+          DISCORD_CLIENT_SECRET=
+          LINKEDIN_CLIENT_ID=
+          LINKEDIN_CLIENT_SECRET=
+          EOF
+
+          cat << 'EOF' > backend/src/db.js
+          const { Pool } = require('pg');
+          const crypto = require('crypto');
+
+          const pool = new Pool({
+            connectionString: process.env.DATABASE_URL,
+            ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false
+          });
+
+          const ALGO = 'aes-256-gcm';
+          const KEY = Buffer.from(
+            (process.env.TOKEN_ENCRYPTION_KEY || crypto.randomBytes(32).toString('hex')).slice(0, 64),
+            'hex'
+          );
+
+          function encryptToken(plainText) {
+            if (!plainText) return null;
+            const iv = crypto.randomBytes(12);
+            const cipher = crypto.createCipheriv(ALGO, KEY, iv);
+            const encrypted = Buffer.concat([cipher.update(plainText, 'utf8'), cipher.final()]);
+            const tag = cipher.getAuthTag();
+            return `${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+          }
+
+          function decryptToken(cipherText) {
+            if (!cipherText) return null;
+            const [ivHex, tagHex, dataHex] = cipherText.split(':');
+            const decipher = crypto.createDecipheriv(ALGO, KEY, Buffer.from(ivHex, 'hex'));
+            decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+            return decipher.update(Buffer.from(dataHex, 'hex'), null, 'utf8') + decipher.final('utf8');
+          }
+
+          async function logAudit({ ownerId, actorId, actorLabel, action, targetResource, metadata = {}, ip }) {
+            await pool.query(
+              `INSERT INTO audit_logs (owner_id, actor_id, actor_label, action, target_resource, metadata, ip_address)
+               VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+              [ownerId, actorId, actorLabel, action, targetResource, JSON.stringify(metadata), ip || null]
+            );
+          }
+
+          module.exports = { pool, encryptToken, decryptToken, logAudit };
+          EOF
+
+          cat << 'EOF' > backend/src/middleware/rateLimit.js
+          const rateLimit = require('express-rate-limit');
+
+          const authLimiter = rateLimit({
+            windowMs: 15 * 60 * 1000,
+            max: 20,
+            standardHeaders: true,
+            legacyHeaders: false,
+            message: { error: 'Too many authentication attempts. Try again in 15 minutes.' }
+          });
+
+          const apiLimiter = rateLimit({
+            windowMs: 60 * 1000,
+            max: 120,
+            standardHeaders: true,
+            legacyHeaders: false,
+            message: { error: 'Rate limit exceeded. Please slow down requests.' }
+          });
+
+          module.exports = { authLimiter, apiLimiter };
+          EOF
+
+          cat << 'EOF' > backend/src/middleware/auth.js
+          const jwt = require('jsonwebtoken');
+          const { pool } = require('../db');
+
+          async function authenticate(req, res, next) {
+            const header = req.headers.authorization;
+            if (!header || !header.startsWith('Bearer ')) {
+              return res.status(401).json({ error: 'Missing or invalid Authorization header.' });
+            }
+            const token = header.slice(7);
+            try {
+              const decoded = jwt.verify(token, process.env.JWT_SECRET);
+              const sessionRes = await pool.query(
+                `SELECT s.revoked, s.expires_at, u.id, u.email, u.phone, u.display_name, u.account_type, u.email_verified, u.phone_verified
+                 FROM user_sessions s
+                 JOIN users u ON u.id = s.user_id
+                 WHERE s.token_jti = $1`,
+                [decoded.jti]
+              );
+
+              if (sessionRes.rows.length === 0) {
+                return res.status(401).json({ error: 'Session not found.' });
+              }
+              const session = sessionRes.rows[0];
+              if (session.revoked || new Date(session.expires_at) < new Date()) {
+                return res.status(401).json({ error: 'Session expired or revoked.' });
+              }
+
+              req.user = {
+                id: session.id,
+                email: session.email,
+                phone: session.phone,
+                displayName: session.display_name,
+                accountType: session.account_type,
+                emailVerified: session.email_verified,
+                phoneVerified: session.phone_verified,
+                jti: decoded.jti,
+                clientPlatform: decoded.clientPlatform || 'WEB'
+              };
+              next();
+            } catch (err) {
+              return res.status(401).json({ error: 'Invalid or expired token.' });
+            }
+          }
+
+          function requireOwnerAndroid(req, res, next) {
+            if (req.user.accountType !== 'OWNER') {
+              return res.status(403).json({ error: 'Only Account Owners can perform this action.' });
+            }
+            if (req.headers['x-client-platform'] !== 'ANDROID_APP') {
+              return res.status(403).json({
+                error: 'Invitations and owner governance actions must originate from the SocialHQ Android app.'
+              });
+            }
+            next();
+          }
+
+          module.exports = { authenticate, requireOwnerAndroid };
+          EOF
+
+          cat << 'EOF' > backend/src/services/messagingService.js
+          const nodemailer = require('nodemailer');
+          const twilio = require('twilio');
+
+          const mailTransporter = process.env.SMTP_HOST
+            ? nodemailer.createTransport({
+                host: process.env.SMTP_HOST,
+                port: Number(process.env.SMTP_PORT || 587),
+                secure: Number(process.env.SMTP_PORT) === 465,
+                auth: {
+                  user: process.env.SMTP_USER,
+                  pass: process.env.SMTP_PASS
+                }
+              })
+            : null;
+
+          const twilioClient =
+            process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN
+              ? twilio(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN)
+              : null;
+
+          async function sendEmail({ to, subject, text, html }) {
+            if (!mailTransporter) {
+              console.log(`[EMAIL FALLBACK - Configure SMTP] To: ${to} | Subject: ${subject}\n${text}`);
+              return { delivered: false, fallback: true };
+            }
+            await mailTransporter.sendMail({
+              from: process.env.EMAIL_FROM || 'no-reply@socialhq.app',
+              to,
+              subject,
+              text,
+              html
+            });
+            return { delivered: true };
+          }
+
+          async function sendSms({ to, body }) {
+            if (!twilioClient || !process.env.TWILIO_PHONE_NUMBER) {
+              console.log(`[SMS FALLBACK - Configure Twilio] To: ${to} | Body: ${body}`);
+              return { delivered: false, fallback: true };
+            }
+            await twilioClient.messages.create({
+              from: process.env.TWILIO_PHONE_NUMBER,
+              to,
+              body
+            });
+            return { delivered: true };
+          }
+
+          module.exports = { sendEmail, sendSms };
+          EOF
+
+          cat << 'EOF' > backend/src/services/oauthService.js
+          const PLATFORM_CONFIGS = {
+            INSTAGRAM: {
+              name: 'Instagram',
+              authUrl: 'https://api.instagram.com/oauth/authorize',
+              tokenUrl: 'https://api.instagram.com/oauth/access_token',
+              clientIdEnv: 'INSTAGRAM_CLIENT_ID',
+              clientSecretEnv: 'INSTAGRAM_CLIENT_SECRET',
+              scopes: ['instagram_business_basic', 'instagram_business_manage_insights', 'instagram_business_content_publish'],
+              capabilities: {
+                profileInfo: true,
+                analytics: true,
+                contentPublishing: true,
+                directMessages: false,
+                apiNotice: 'Requires Instagram Professional (Business/Creator) account linked via Meta Graph API. Personal accounts do not support publishing or insights.'
+              }
+            },
+            TIKTOK: {
+              name: 'TikTok',
+              authUrl: 'https://www.tiktok.com/v2/auth/authorize/',
+              tokenUrl: 'https://open.tiktokapis.com/v2/oauth/token/',
+              clientIdEnv: 'TIKTOK_CLIENT_KEY',
+              clientSecretEnv: 'TIKTOK_CLIENT_SECRET',
+              scopes: ['user.info.basic', 'user.info.stats', 'video.list'],
+              capabilities: {
+                profileInfo: true,
+                analytics: true,
+                contentPublishing: false,
+                directMessages: false,
+                apiNotice: 'TikTok Display API provides profile stats and video metrics. Direct video upload requires audited Content Posting API approval.'
+              }
+            },
+            YOUTUBE: {
+              name: 'YouTube',
+              authUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
+              tokenUrl: 'https://oauth2.googleapis.com/token',
+              clientIdEnv: 'YOUTUBE_CLIENT_ID',
+              clientSecretEnv: 'YOUTUBE_CLIENT_SECRET',
+              scopes: [
+                'https://www.googleapis.com/auth/youtube.readonly',
+                'https://www.googleapis.com/auth/yt-analytics.readonly'
+              ],
+              capabilities: {
+                profileInfo: true,
+                analytics: true,
+                contentPublishing: true,
+                directMessages: false,
+                apiNotice: 'YouTube Data & Analytics APIs support channel stats, subscriber counts, and video metadata. Private DMs do not exist on YouTube.'
+              }
+            },
+            FACEBOOK: {
+              name: 'Facebook',
+              authUrl: 'https://www.facebook.com/v20.0/dialog/oauth',
+              tokenUrl: 'https://graph.facebook.com/v20.0/oauth/access_token',
+              clientIdEnv: 'FACEBOOK_APP_ID',
+              clientSecretEnv: 'FACEBOOK_APP_SECRET',
+              scopes: ['pages_show_list', 'pages_read_engagement', 'pages_manage_posts'],
+              capabilities: {
+                profileInfo: true,
+                analytics: true,
+                contentPublishing: true,
+                directMessages: false,
+                apiNotice: 'Meta Graph API supports Facebook Pages management and Page Insights. Personal profile posting and personal DMs are restricted by Meta.'
+              }
+            },
+            SNAPCHAT: {
+              name: 'Snapchat',
+              authUrl: 'https://accounts.snapchat.com/accounts/oauth2/auth',
+              tokenUrl: 'https://accounts.snapchat.com/accounts/oauth2/token',
+              clientIdEnv: 'SNAPCHAT_CLIENT_ID',
+              clientSecretEnv: 'SNAPCHAT_CLIENT_SECRET',
+              scopes: ['https://auth.snapchat.com/oauth2/api/user.display_name', 'https://auth.snapchat.com/oauth2/api/user.bitmoji.avatar'],
+              capabilities: {
+                profileInfo: true,
+                analytics: false,
+                contentPublishing: false,
+                directMessages: false,
+                apiNotice: 'Snapchat Login Kit exposes Display Name, External ID, and Bitmoji. Public Profile analytics and Snaps cannot be read or posted via standard OAuth.'
+              }
+            },
+            X: {
+              name: 'X (Twitter)',
+              authUrl: 'https://twitter.com/i/oauth2/authorize',
+              tokenUrl: 'https://api.twitter.com/2/oauth2/token',
+              clientIdEnv: 'X_CLIENT_ID',
+              clientSecretEnv: 'X_CLIENT_SECRET',
+              scopes: ['tweet.read', 'users.read', 'offline.access'],
+              capabilities: {
+                profileInfo: true,
+                analytics: true,
+                contentPublishing: true,
+                directMessages: false,
+                apiNotice: 'X API v2 supports profile metrics and post creation. Engagement analytics and high-volume reads require Basic/Pro X API tier.'
+              }
+            },
+            TWITCH: {
+              name: 'Twitch',
+              authUrl: 'https://id.twitch.tv/oauth2/authorize',
+              tokenUrl: 'https://id.twitch.tv/oauth2/token',
+              clientIdEnv: 'TWITCH_CLIENT_ID',
+              clientSecretEnv: 'TWITCH_CLIENT_SECRET',
+              scopes: ['user:read:email', 'channel:read:subscriptions', 'moderator:read:followers'],
+              capabilities: {
+                profileInfo: true,
+                analytics: true,
+                contentPublishing: false,
+                directMessages: false,
+                apiNotice: 'Twitch Helix API supports channel info, follower counts, stream status, and subscriber metrics. VOD uploads are not supported via Helix.'
+              }
+            },
+            DISCORD: {
+              name: 'Discord',
+              authUrl: 'https://discord.com/api/oauth2/authorize',
+              tokenUrl: 'https://discord.com/api/oauth2/token',
+              clientIdEnv: 'DISCORD_CLIENT_ID',
+              clientSecretEnv: 'DISCORD_CLIENT_SECRET',
+              scopes: ['identify', 'guilds'],
+              capabilities: {
+                profileInfo: true,
+                analytics: false,
+                contentPublishing: false,
+                directMessages: false,
+                apiNotice: 'Discord User OAuth2 provides user identity and joined guild list. Discord does not provide user-level analytics or posting on behalf of user accounts.'
+              }
+            },
+            LINKEDIN: {
+              name: 'LinkedIn',
+              authUrl: 'https://www.linkedin.com/oauth/v2/authorization',
+              tokenUrl: 'https://www.linkedin.com/oauth/v2/accessToken',
+              clientIdEnv: 'LINKEDIN_CLIENT_ID',
+              clientSecretEnv: 'LINKEDIN_CLIENT_SECRET',
+              scopes: ['openid', 'profile', 'email', 'w_member_social'],
+              capabilities: {
+                profileInfo: true,
+                analytics: false,
+                contentPublishing: true,
+                directMessages: false,
+                apiNotice: 'LinkedIn OpenID & Share API support profile identity and member posts. Detailed follower analytics require approved LinkedIn Marketing Partner access.'
+              }
+            }
+          };
+
+          function buildAuthorizationUrl(platform, state, redirectUri) {
+            const cfg = PLATFORM_CONFIGS[platform];
+            if (!cfg) throw new Error('Unsupported platform');
+            const clientId = process.env[cfg.clientIdEnv];
+            if (!clientId) {
+              throw new Error(`${cfg.name} OAuth Client ID is not configured on the server.`);
+            }
+            const params = new URLSearchParams({
+              client_id: clientId,
+              redirect_uri: redirectUri,
+              response_type: 'code',
+              scope: cfg.scopes.join(' '),
+              state
+            });
+            if (platform === 'X') {
+              params.set('code_challenge', state.slice(0, 43));
+              params.set('code_challenge_method', 'plain');
+            }
+            return `${cfg.authUrl}?${params.toString()}`;
+          }
+
+          async function exchangeCodeForTokens(platform, code, redirectUri, state) {
+            const cfg = PLATFORM_CONFIGS[platform];
+            const clientId = process.env[cfg.clientIdEnv];
+            const clientSecret = process.env[cfg.clientSecretEnv];
+
+            const body = new URLSearchParams({
+              client_id: clientId,
+              client_secret: clientSecret,
+              code,
+              grant_type: 'authorization_code',
+              redirect_uri: redirectUri
+            });
+            if (platform === 'X') {
+              body.set('code_verifier', state.slice(0, 43));
+            }
+
+            const response = await fetch(cfg.tokenUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+              body: body.toString()
+            });
+
+            if (!response.ok) {
+              const errText = await response.text();
+              throw new Error(`OAuth token exchange failed for ${cfg.name}: ${errText}`);
+            }
+            return response.json();
+          }
+
+          async function fetchPlatformProfile(platform, accessToken) {
+            switch (platform) {
+              case 'DISCORD': {
+                const res = await fetch('https://discord.com/api/users/@me', {
+                  headers: { Authorization: `Bearer ${accessToken}` }
+                });
+                const data = await res.json();
+                return {
+                  platformAccountId: data.id,
+                  handle: `@${data.username}`,
+                  avatarUrl: data.avatar ? `https://cdn.discordapp.com/avatars/${data.id}/${data.avatar}.png` : null,
+                  metrics: { status: 'Connected via Discord OAuth2' }
+                };
+              }
+              case 'TWITCH': {
+                const res = await fetch('https://api.twitch.tv/helix/users', {
+                  headers: {
+                    Authorization: `Bearer ${accessToken}`,
+                    'Client-Id': process.env.TWITCH_CLIENT_ID
+                  }
+                });
+                const data = await res.json();
+                const user = data.data?.[0];
+                return {
+                  platformAccountId: user.id,
+                  handle: `@${user.login}`,
+                  avatarUrl: user.profile_image_url,
+                  metrics: { broadcasterType: user.broadcaster_type || 'standard' }
+                };
+              }
+              case 'YOUTUBE': {
+                const res = await fetch('https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics&mine=true', {
+                  headers: { Authorization: `Bearer ${accessToken}` }
+                });
+                const data = await res.json();
+                const ch = data.items?.[0];
+                return {
+                  platformAccountId: ch.id,
+                  handle: ch.snippet?.customUrl || ch.snippet?.title,
+                  avatarUrl: ch.snippet?.thumbnails?.default?.url,
+                  metrics: {
+                    subscribers: Number(ch.statistics?.subscriberCount || 0),
+                    views: Number(ch.statistics?.viewCount || 0),
+                    videos: Number(ch.statistics?.videoCount || 0)
+                  }
+                };
+              }
+              case 'X': {
+                const res = await fetch('https://api.twitter.com/2/users/me?user.fields=profile_image_url,public_metrics', {
+                  headers: { Authorization: `Bearer ${accessToken}` }
+                });
+                const data = await res.json();
+                return {
+                  platformAccountId: data.data.id,
+                  handle: `@${data.data.username}`,
+                  avatarUrl: data.data.profile_image_url,
+                  metrics: data.data.public_metrics || {}
+                };
+              }
+              case 'LINKEDIN': {
+                const res = await fetch('https://api.linkedin.com/v2/userinfo', {
+                  headers: { Authorization: `Bearer ${accessToken}` }
+                });
+                const data = await res.json();
+                return {
+                  platformAccountId: data.sub,
+                  handle: data.name,
+                  avatarUrl: data.picture || null,
+                  metrics: { emailVerified: Boolean(data.email_verified) }
+                };
+              }
+              case 'INSTAGRAM': {
+                const res = await fetch(`https://graph.instagram.com/me?fields=id,username,followers_count,media_count&access_token=${encodeURIComponent(accessToken)}`);
+                const data = await res.json();
+                return {
+                  platformAccountId: data.id,
+                  handle: `@${data.username}`,
+                  avatarUrl: null,
+                  metrics: { followers: data.followers_count ?? null, mediaCount: data.media_count ?? null }
+                };
+              }
+              case 'FACEBOOK': {
+                const res = await fetch(`https://graph.facebook.com/me?fields=id,name,picture&access_token=${encodeURIComponent(accessToken)}`);
+                const data = await res.json();
+                return {
+                  platformAccountId: data.id,
+                  handle: data.name,
+                  avatarUrl: data.picture?.data?.url || null,
+                  metrics: { accountScope: 'Graph API Authorized' }
+                };
+              }
+              case 'TIKTOK': {
+                const res = await fetch('https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,avatar_url,follower_count,likes_count', {
+                  headers: { Authorization: `Bearer ${accessToken}` }
+                });
+                const data = await res.json();
+                const u = data.data?.user || {};
+                return {
+                  platformAccountId: u.open_id,
+                  handle: u.display_name,
+                  avatarUrl: u.avatar_url || null,
+                  metrics: { followers: u.follower_count ?? null, likes: u.likes_count ?? null }
+                };
+              }
+              case 'SNAPCHAT': {
+                const res = await fetch('https://kit.snapchat.com/v1/me', {
+                  method: 'POST',
+                  headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ query: '{me{externalId displayName bitmoji{avatar}}}' })
+                });
+                const data = await res.json();
+                const me = data.data?.me || {};
+                return {
+                  platformAccountId: me.externalId,
+                  handle: me.displayName,
+                  avatarUrl: me.bitmoji?.avatar || null,
+                  metrics: { note: 'Analytics unavailable via Snapchat Login Kit' }
+                };
+              }
+              default:
+                throw new Error('Unsupported platform profile fetch');
+            }
+          }
+
+          module.exports = {
+            PLATFORM_CONFIGS,
+            buildAuthorizationUrl,
+            exchangeCodeForTokens,
+            fetchPlatformProfile
+          };
+          EOF
+
+          cat << 'EOF' > backend/src/routes/auth.js
+          const express = require('express');
+          const bcrypt = require('bcryptjs');
+          const jwt = require('jsonwebtoken');
+          const crypto = require('crypto');
+          const { v4: uuidv4 } = require('uuid');
+          const { pool, logAudit } = require('../db');
+          const { authenticate } = require('../middleware/auth');
+          const { authLimiter } = require('../middleware/rateLimit');
+          const { sendEmail, sendSms } = require('../services/messagingService');
+
+          const router = express.Router();
+
+          function issueToken(user, clientPlatform) {
+            const jti = uuidv4();
+            const expiresInDays = 14;
+            const expiresAt = new Date(Date.now() + expiresInDays * 24 * 60 * 60 * 1000);
+            const token = jwt.sign(
+              { sub: user.id, accountType: user.account_type, jti, clientPlatform },
+              process.env.JWT_SECRET,
+              { expiresIn: `${expiresInDays}d` }
+            );
+            return { token, jti, expiresAt };
+          }
+
+          router.post('/register', authLimiter, async (req, res) => {
+            try {
+              const { email, phone, password, displayName, accountType } = req.body;
+              if (!email || !password || !displayName || !['OWNER', 'MANAGER'].includes(accountType)) {
+                return res.status(400).json({ error: 'Valid email, password, displayName, and accountType are required.' });
+              }
+              if (password.length < 10) {
+                return res.status(400).json({ error: 'Password must be at least 10 characters long.' });
+              }
+
+              const passwordHash = await bcrypt.hash(password, 12);
+              const verificationCode = String(crypto.randomInt(100000, 999999));
+              const verificationExpires = new Date(Date.now() + 30 * 60 * 1000);
+
+              const result = await pool.query(
+                `INSERT INTO users (email, phone, password_hash, display_name, account_type, verification_code, verification_expires_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
+                 RETURNING id, email, phone, display_name, account_type, email_verified, phone_verified`,
+                [email.toLowerCase().trim(), phone ? phone.trim() : null, passwordHash, displayName.trim(), accountType, verificationCode, verificationExpires]
+              );
+
+              const user = result.rows[0];
+              const clientPlatform = req.headers['x-client-platform'] || 'WEB';
+              const { token, jti, expiresAt } = issueToken(user, clientPlatform);
+
+              await pool.query(
+                `INSERT INTO user_sessions (user_id, token_jti, user_agent, ip_address, expires_at)
+                 VALUES ($1, $2, $3, $4, $5)`,
+                [user.id, jti, req.headers['user-agent'] || '', req.ip, expiresAt]
+              );
+
+              await sendEmail({
+                to: user.email,
+                subject: 'SocialHQ — Verify Your Account',
+                text: `Your SocialHQ verification code is: ${verificationCode}. It expires in 30 minutes.`
+              });
+
+              if (user.phone) {
+                await sendSms({
+                  to: user.phone,
+                  body: `SocialHQ verification code: ${verificationCode} (expires in 30m)`
+                });
+              }
+
+              if (user.account_type === 'OWNER') {
+                await logAudit({
+                  ownerId: user.id,
+                  actorId: user.id,
+                  actorLabel: `${user.display_name} (Owner)`,
+                  action: 'OWNER_ACCOUNT_CREATED',
+                  targetResource: user.email,
+                  ip: req.ip
+                });
+              }
+
+              res.status(201).json({
+                token,
+                user: {
+                  id: user.id,
+                  email: user.email,
+                  phone: user.phone,
+                  displayName: user.display_name,
+                  accountType: user.account_type,
+                  emailVerified: user.email_verified,
+                  phoneVerified: user.phone_verified
+                }
+              });
+            } catch (err) {
+              if (err.code === '23505') {
+                return res.status(409).json({ error: 'An account with this email or phone number already exists.' });
+              }
+              res.status(500).json({ error: 'Registration failed.' });
+            }
+          });
+
+          router.post('/verify-contact', authenticate, async (req, res) => {
+            const { code, channel } = req.body;
+            if (!code || !['EMAIL', 'PHONE'].includes(channel)) {
+              return res.status(400).json({ error: 'Code and channel (EMAIL or PHONE) required.' });
+            }
+            const userRes = await pool.query(
+              'SELECT verification_code, verification_expires_at FROM users WHERE id = $1',
+              [req.user.id]
+            );
+            const row = userRes.rows[0];
+            if (!row || row.verification_code !== String(code).trim() || new Date(row.verification_expires_at) < new Date()) {
+              return res.status(400).json({ error: 'Invalid or expired verification code.' });
+            }
+
+            const col = channel === 'EMAIL' ? 'email_verified' : 'phone_verified';
+            await pool.query(
+              `UPDATE users SET ${col} = TRUE, verification_code = NULL, verification_expires_at = NULL WHERE id = $1`,
+              [req.user.id]
+            );
+            res.json({ verified: true, channel });
+          });
+
+          router.post('/login', authLimiter, async (req, res) => {
+            try {
+              const { email, password } = req.body;
+              if (!email || !password) {
+                return res.status(400).json({ error: 'Email and password are required.' });
+              }
+
+              const userRes = await pool.query('SELECT * FROM users WHERE email = $1', [email.toLowerCase().trim()]);
+              if (userRes.rows.length === 0) {
+                return res.status(401).json({ error: 'Invalid credentials.' });
+              }
+              const user = userRes.rows[0];
+              const valid = await bcrypt.compare(password, user.password_hash);
+              if (!valid) {
+                return res.status(401).json({ error: 'Invalid credentials.' });
+              }
+
+              const clientPlatform = req.headers['x-client-platform'] || 'WEB';
+              const { token, jti, expiresAt } = issueToken(user, clientPlatform);
+
+              await pool.query(
+                `INSERT INTO user_sessions (user_id, token_jti, user_agent, ip_address, expires_at)
+                 VALUES ($1, $2, $3, $4, $5)`,
+                [user.id, jti, req.headers['user-agent'] || '', req.ip, expiresAt]
+              );
+
+              res.json({
+                token,
+                user: {
+                  id: user.id,
+                  email: user.email,
+                  phone: user.phone,
+                  displayName: user.display_name,
+                  accountType: user.account_type,
+                  emailVerified: user.email_verified,
+                  phoneVerified: user.phone_verified
+                }
+              });
+            } catch (err) {
+              res.status(500).json({ error: 'Login failed.' });
+            }
+          });
+
+          router.post('/logout', authenticate, async (req, res) => {
+            await pool.query('UPDATE user_sessions SET revoked = TRUE WHERE token_jti = $1', [req.user.jti]);
+            res.json({ loggedOut: true });
+          });
+
+          router.delete('/account', authenticate, async (req, res) => {
+            await pool.query('DELETE FROM users WHERE id = $1', [req.user.id]);
+            res.json({ deleted: true });
+          });
+
+          module.exports = router;
+          EOF
+
+          cat << 'EOF' > backend/src/routes/accounts.js
+          const express = require('express');
+          const crypto = require('crypto');
+          const jwt = require('jsonwebtoken');
+          const { pool, encryptToken, decryptToken, logAudit } = require('../db');
+          const { authenticate, requireOwnerAndroid } = require('../middleware/auth');
+          const {
+            PLATFORM_CONFIGS,
+            buildAuthorizationUrl,
+            exchangeCodeForTokens,
+            fetchPlatformProfile
+          } = require('../services/oauthService');
+
+          const router = express.Router();
+
+          router.get('/platforms', authenticate, (req, res) => {
+            const list = Object.entries(PLATFORM_CONFIGS).map(([key, cfg]) => ({
+              platform: key,
+              name: cfg.name,
+              configuredOnServer: Boolean(process.env[cfg.clientIdEnv]),
+              capabilities: cfg.capabilities
+            }));
+            res.json({ platforms: list });
+          });
+
+          router.post('/oauth/start', authenticate, requireOwnerAndroid, (req, res) => {
+            try {
+              const { platform } = req.body;
+              const upper = String(platform || '').toUpperCase();
+              if (!PLATFORM_CONFIGS[upper]) {
+                return res.status(400).json({ error: 'Unsupported social platform.' });
+              }
+              const redirectUri = `${process.env.APP_BASE_URL}/api/accounts/oauth/callback/${upper.toLowerCase()}`;
+              const state = jwt.sign(
+                { ownerId: req.user.id, platform: upper, nonce: crypto.randomBytes(16).toString('hex') },
+                process.env.JWT_SECRET,
+                { expiresIn: '15m' }
+              );
+              const authorizationUrl = buildAuthorizationUrl(upper, state, redirectUri);
+              res.json({ authorizationUrl, platform: upper });
+            } catch (err) {
+              res.status(400).json({ error: err.message });
+            }
+          });
+
+          router.get('/oauth/callback/:platform', async (req, res) => {
+            try {
+              const upper = req.params.platform.toUpperCase();
+              const { code, state, error } = req.query;
+              if (error) {
+                return res.status(400).send(`<h3>OAuth Authorization Cancelled: ${error}</h3>`);
+              }
+              const decoded = jwt.verify(state, process.env.JWT_SECRET);
+              if (decoded.platform !== upper) {
+                return res.status(400).send('<h3>Invalid OAuth state mismatch.</h3>');
+              }
+
+              const redirectUri = `${process.env.APP_BASE_URL}/api/accounts/oauth/callback/${upper.toLowerCase()}`;
+              const tokenData = await exchangeCodeForTokens(upper, code, redirectUri, state);
+              const profile = await fetchPlatformProfile(upper, tokenData.access_token);
+              const cfg = PLATFORM_CONFIGS[upper];
+
+              const expiresAt = tokenData.expires_in
+                ? new Date(Date.now() + Number(tokenData.expires_in) * 1000)
+                : null;
+
+              await pool.query(
+                `INSERT INTO social_accounts (
+                   owner_id, platform, platform_account_id, handle, avatar_url,
+                   encrypted_access_token, encrypted_refresh_token, token_expires_at,
+                   scopes, capabilities, metrics_snapshot, status
+                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'ACTIVE')
+                 ON CONFLICT (owner_id, platform, platform_account_id)
+                 DO UPDATE SET
+                   handle = EXCLUDED.handle,
+                   avatar_url = EXCLUDED.avatar_url,
+                   encrypted_access_token = EXCLUDED.encrypted_access_token,
+                   encrypted_refresh_token = COALESCE(EXCLUDED.encrypted_refresh_token, social_accounts.encrypted_refresh_token),
+                   token_expires_at = EXCLUDED.token_expires_at,
+                   metrics_snapshot = EXCLUDED.metrics_snapshot,
+                   status = 'ACTIVE'`,
+                [
+                  decoded.ownerId,
+                  upper,
+                  profile.platformAccountId,
+                  profile.handle,
+                  profile.avatarUrl,
+                  encryptToken(tokenData.access_token),
+                  encryptToken(tokenData.refresh_token || null),
+                  expiresAt,
+                  cfg.scopes,
+                  JSON.stringify(cfg.capabilities),
+                  JSON.stringify(profile.metrics)
+                ]
+              );
+
+              await logAudit({
+                ownerId: decoded.ownerId,
+                actorId: decoded.ownerId,
+                actorLabel: 'Account Owner',
+                action: 'SOCIAL_ACCOUNT_CONNECTED',
+                targetResource: `${cfg.name} (${profile.handle})`,
+                ip: req.ip
+              });
+
+              res.send(`
+                <!DOCTYPE html>
+                <html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+                <style>body{background:#09090D;color:#fff;font-family:sans-serif;text-align:center;padding:48px;}
+                .btn{display:inline-block;margin-top:20px;padding:14px 28px;background:#DC143C;color:#fff;text-decoration:none;border-radius:8px;font-weight:bold;}</style>
+                </head><body>
+                <h2>${cfg.name} Connected</h2>
+                <p>Account <strong>${profile.handle}</strong> linked securely via official OAuth.</p>
+                <a class="btn" href="socialhq://oauth-complete?platform=${upper}">Return to SocialHQ App</a>
+                </body></html>
+              `);
+            } catch (err) {
+              res.status(500).send(`<h3>OAuth Connection Error</h3><p>${err.message}</p>`);
+            }
+          });
+
+          router.get('/', authenticate, async (req, res) => {
+            if (req.user.accountType === 'OWNER') {
+              const result = await pool.query(
+                `SELECT id, platform, platform_account_id, handle, avatar_url, scopes, capabilities, metrics_snapshot, status, connected_at
+                 FROM social_accounts WHERE owner_id = $1 ORDER BY connected_at DESC`,
+                [req.user.id]
+              );
+              return res.json({ accounts: result.rows });
+            }
+
+            const result = await pool.query(
+              `SELECT sa.id, sa.platform, sa.platform_account_id, sa.handle, sa.avatar_url,
+                      sa.capabilities, sa.metrics_snapshot, sa.status, sa.connected_at,
+                      tm.role AS manager_role, u.display_name AS owner_name
+               FROM team_memberships tm
+               JOIN social_accounts sa ON sa.id = ANY(tm.assigned_account_ids)
+               JOIN users u ON u.id = tm.owner_id
+               WHERE tm.manager_id = $1 AND tm.status = 'ACTIVE'`,
+              [req.user.id]
+            );
+            res.json({ accounts: result.rows });
+          });
+
+          router.post('/:id/sync', authenticate, async (req, res) => {
+            try {
+              const accRes = await pool.query('SELECT * FROM social_accounts WHERE id = $1', [req.params.id]);
+              if (accRes.rows.length === 0) return res.status(404).json({ error: 'Account not found.' });
+              const acc = accRes.rows[0];
+
+              if (req.user.accountType === 'OWNER') {
+                if (acc.owner_id !== req.user.id) return res.status(403).json({ error: 'Access denied.' });
+              } else {
+                const memRes = await pool.query(
+                  `SELECT role FROM team_memberships
+                   WHERE manager_id = $1 AND owner_id = $2 AND status = 'ACTIVE' AND $3 = ANY(assigned_account_ids)`,
+                  [req.user.id, acc.owner_id, acc.id]
+                );
+                if (memRes.rows.length === 0 || memRes.rows[0].role === 'VIEWER') {
+                  return res.status(403).json({ error: 'Insufficient permissions to trigger account sync.' });
+                }
+              }
+
+              const accessToken = decryptToken(acc.encrypted_access_token);
+              const profile = await fetchPlatformProfile(acc.platform, accessToken);
+
+              await pool.query(
+                'UPDATE social_accounts SET handle = $1, avatar_url = $2, metrics_snapshot = $3 WHERE id = $4',
+                [profile.handle, profile.avatarUrl, JSON.stringify(profile.metrics), acc.id]
+              );
+
+              await logAudit({
+                ownerId: acc.owner_id,
+                actorId: req.user.id,
+                actorLabel: `${req.user.displayName} (${req.user.accountType})`,
+                action: 'ACCOUNT_METRICS_SYNCED',
+                targetResource: `${acc.platform} (${profile.handle})`,
+                ip: req.ip
+              });
+
+              res.json({ synced: true, metrics: profile.metrics });
+            } catch (err) {
+              res.status(502).json({ error: `Platform API sync failed: ${err.message}` });
+            }
+          });
+
+          router.delete('/:id', authenticate, requireOwnerAndroid, async (req, res) => {
+            const delRes = await pool.query(
+              'DELETE FROM social_accounts WHERE id = $1 AND owner_id = $2 RETURNING platform, handle',
+              [req.params.id, req.user.id]
+            );
+            if (delRes.rows.length === 0) return res.status(404).json({ error: 'Account not found.' });
+
+            await logAudit({
+              ownerId: req.user.id,
+              actorId: req.user.id,
+              actorLabel: `${req.user.displayName} (Owner)`,
+              action: 'SOCIAL_ACCOUNT_DISCONNECTED',
+              targetResource: `${delRes.rows[0].platform} (${delRes.rows[0].handle})`,
+              ip: req.ip
+            });
+            res.json({ disconnected: true });
+          });
+
+          module.exports = router;
+          EOF
+
+          cat << 'EOF' > backend/src/routes/invitations.js
+          const express = require('express');
+          const crypto = require('crypto');
+          const { pool, logAudit } = require('../db');
+          const { authenticate, requireOwnerAndroid } = require('../middleware/auth');
+          const { sendEmail, sendSms } = require('../services/messagingService');
+
+          const router = express.Router();
+
+          function hashToken(raw) {
+            return crypto.createHash('sha256').update(raw).digest('hex');
+          }
+
+          function generateReferralCode() {
+            return 'SHQ-' + crypto.randomBytes(3).toString('hex').toUpperCase();
+          }
+
+          router.post('/', authenticate, requireOwnerAndroid, async (req, res) => {
+            try {
+              const { recipientContact, deliveryChannel, proposedRole, assignedAccountIds, securityWarningConfirmed } = req.body;
+
+              if (!securityWarningConfirmed) {
+                return res.status(400).json({
+                  error: 'You must acknowledge the Trusted People Security Warning before sending an invitation.'
+                });
+              }
+              if (!recipientContact || !['EMAIL', 'SMS'].includes(deliveryChannel)) {
+                return res.status(400).json({ error: 'Valid recipientContact and deliveryChannel (EMAIL or SMS) required.' });
+              }
+              if (!['ADMIN', 'MANAGER', 'VIEWER'].includes(proposedRole)) {
+                return res.status(400).json({ error: 'Invalid role. Must be ADMIN, MANAGER, or VIEWER.' });
+              }
+
+              const rawInviteToken = crypto.randomBytes(32).toString('hex');
+              const inviteTokenHash = hashToken(rawInviteToken);
+              const referralCode = generateReferralCode();
+              const expiresAt = new Date(Date.now() + 48 * 60 * 60 * 1000);
+
+              const result = await pool.query(
+                `INSERT INTO invitations (
+                   owner_id, recipient_contact, delivery_channel, referral_code,
+                   invite_token_hash, proposed_role, assigned_account_ids, expires_at
+                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+                 RETURNING id, referral_code, proposed_role, status, expires_at`,
+                [
+                  req.user.id,
+                  recipientContact.trim(),
+                  deliveryChannel,
+                  referralCode,
+                  inviteTokenHash,
+                  proposedRole,
+                  assignedAccountIds || [],
+                  expiresAt
+                ]
+              );
+
+              const inviteUrl = `${process.env.APP_BASE_URL}/portal/?token=${rawInviteToken}`;
+
+              if (deliveryChannel === 'EMAIL') {
+                await sendEmail({
+                  to: recipientContact.trim(),
+                  subject: `${req.user.displayName} invited you to manage accounts on SocialHQ`,
+                  text: `You have been invited as ${proposedRole} on SocialHQ.\n\nOpen this secure link in your mobile or desktop browser (no app download required):\n${inviteUrl}\n\nReferral Code: ${referralCode}\nExpires in 48 hours.`
+                });
+              } else {
+                await sendSms({
+                  to: recipientContact.trim(),
+                  body: `SocialHQ Invite from ${req.user.displayName} (${proposedRole}). Open in browser: ${inviteUrl} | Code: ${referralCode}`
+                });
+              }
+
+              await logAudit({
+                ownerId: req.user.id,
+                actorId: req.user.id,
+                actorLabel: `${req.user.displayName} (Owner)`,
+                action: 'INVITATION_SENT',
+                targetResource: `${recipientContact} (${proposedRole})`,
+                metadata: { referralCode, deliveryChannel },
+                ip: req.ip
+              });
+
+              res.status(201).json({
+                invitation: result.rows[0],
+                inviteUrl,
+                referralCode
+              });
+            } catch (err) {
+              res.status(500).json({ error: 'Failed to create invitation.' });
+            }
+          });
+
+          router.get('/', authenticate, async (req, res) => {
+            if (req.user.accountType !== 'OWNER') {
+              return res.status(403).json({ error: 'Owners only.' });
+            }
+            const result = await pool.query(
+              `SELECT i.id, i.recipient_contact, i.delivery_channel, i.referral_code,
+                      i.proposed_role, i.assigned_account_ids, i.status, i.expires_at, i.created_at,
+                      u.display_name AS candidate_name, u.email AS candidate_email,
+                      u.email_verified AS candidate_email_verified, u.phone_verified AS candidate_phone_verified
+               FROM invitations i
+               LEFT JOIN users u ON u.id = i.accepted_by_user_id
+               WHERE i.owner_id = $1
+               ORDER BY i.created_at DESC`,
+              [req.user.id]
+            );
+            res.json({ invitations: result.rows });
+          });
+
+          router.get('/lookup', async (req, res) => {
+            const { token, code } = req.query;
+            let query;
+            let param;
+
+            if (token) {
+              query = `SELECT i.id, i.proposed_role, i.status, i.token_used, i.expires_at, i.referral_code,
+                              u.display_name AS owner_name
+                       FROM invitations i JOIN users u ON u.id = i.owner_id
+                       WHERE i.invite_token_hash = $1`;
+              param = hashToken(String(token));
+            } else if (code) {
+              query = `SELECT i.id, i.proposed_role, i.status, i.token_used, i.expires_at, i.referral_code,
+                              u.display_name AS owner_name
+                       FROM invitations i JOIN users u ON u.id = i.owner_id
+                       WHERE i.referral_code = $1`;
+              param = String(code).toUpperCase().trim();
+            } else {
+              return res.status(400).json({ error: 'Provide token or referral code.' });
+            }
+
+            const result = await pool.query(query, [param]);
+            if (result.rows.length === 0) {
+              return res.status(404).json({ error: 'Invitation not found.' });
+            }
+            const inv = result.rows[0];
+            if (inv.token_used || inv.status !== 'PENDING_RECIPIENT') {
+              return res.status(410).json({ error: 'This invitation link has already been used or closed.' });
+            }
+            if (new Date(inv.expires_at) < new Date()) {
+              return res.status(410).json({ error: 'This invitation has expired.' });
+            }
+
+            res.json({ invitation: inv });
+          });
+
+          router.post('/respond', authenticate, async (req, res) => {
+            const { token, code, decision } = req.body;
+            if (!['ACCEPT', 'DECLINE'].includes(decision)) {
+              return res.status(400).json({ error: 'Decision must be ACCEPT or DECLINE.' });
+            }
+
+            const clause = token ? 'invite_token_hash = $1' : 'referral_code = $1';
+            const param = token ? hashToken(String(token)) : String(code || '').toUpperCase().trim();
+
+            const invRes = await pool.query(`SELECT * FROM invitations WHERE ${clause}`, [param]);
+            if (invRes.rows.length === 0) return res.status(404).json({ error: 'Invitation not found.' });
+
+            const inv = invRes.rows[0];
+            if (inv.token_used || inv.status !== 'PENDING_RECIPIENT' || new Date(inv.expires_at) < new Date()) {
+              return res.status(410).json({ error: 'Invitation is no longer valid or single-use token was already consumed.' });
+            }
+
+            if (decision === 'ACCEPT' && !req.user.emailVerified && !req.user.phoneVerified) {
+              return res.status(403).json({
+                error: 'Please verify your email or phone number before accepting a manager invitation.'
+              });
+            }
+
+            const newStatus = decision === 'ACCEPT' ? 'PENDING_OWNER_APPROVAL' : 'DECLINED';
+
+            await pool.query(
+              `UPDATE invitations
+               SET status = $1, token_used = TRUE, accepted_by_user_id = $2
+               WHERE id = $3`,
+              [newStatus, req.user.id, inv.id]
+            );
+
+            await pool.query(
+              `INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)`,
+              [
+                inv.owner_id,
+                decision === 'ACCEPT' ? 'Manager Request Ready for Approval' : 'Invitation Declined',
+                decision === 'ACCEPT'
+                  ? `${req.user.displayName} (${req.user.email}) accepted invite ${inv.referral_code} and awaits your final approval.`
+                  : `${inv.recipient_contact} declined invitation ${inv.referral_code}.`
+              ]
+            );
+
+            await logAudit({
+              ownerId: inv.owner_id,
+              actorId: req.user.id,
+              actorLabel: `${req.user.displayName} (Candidate)`,
+              action: decision === 'ACCEPT' ? 'INVITATION_ACCEPTED_BY_RECIPIENT' : 'INVITATION_DECLINED',
+              targetResource: inv.referral_code,
+              ip: req.ip
+            });
+
+            res.json({ status: newStatus });
+          });
+
+          router.post('/:id/review', authenticate, requireOwnerAndroid, async (req, res) => {
+            const { decision, securityWarningConfirmed } = req.body;
+            if (!['APPROVE', 'REJECT'].includes(decision)) {
+              return res.status(400).json({ error: 'Decision must be APPROVE or REJECT.' });
+            }
+            if (decision === 'APPROVE' && !securityWarningConfirmed) {
+              return res.status(400).json({
+                error: 'SECURITY WARNING confirmation is required before granting manager access.'
+              });
+            }
+
+            const invRes = await pool.query(
+              'SELECT * FROM invitations WHERE id = $1 AND owner_id = $2',
+              [req.params.id, req.user.id]
+            );
+            if (invRes.rows.length === 0) return res.status(404).json({ error: 'Invitation not found.' });
+            const inv = invRes.rows[0];
+
+            if (inv.status !== 'PENDING_OWNER_APPROVAL' || !inv.accepted_by_user_id) {
+              return res.status(400).json({ error: 'Invitation is not awaiting owner approval.' });
+            }
+
+            if (decision === 'REJECT') {
+              await pool.query("UPDATE invitations SET status = 'REJECTED' WHERE id = $1", [inv.id]);
+              await logAudit({
+                ownerId: req.user.id,
+                actorId: req.user.id,
+                actorLabel: `${req.user.displayName} (Owner)`,
+                action: 'MANAGER_REQUEST_REJECTED',
+                targetResource: inv.referral_code,
+                ip: req.ip
+              });
+              return res.json({ status: 'REJECTED' });
+            }
+
+            await pool.query("UPDATE invitations SET status = 'APPROVED' WHERE id = $1", [inv.id]);
+            await pool.query(
+              `INSERT INTO team_memberships (owner_id, manager_id, role, assigned_account_ids, security_warning_acknowledged, status)
+               VALUES ($1, $2, $3, $4, TRUE, 'ACTIVE')
+               ON CONFLICT (owner_id, manager_id)
+               DO UPDATE SET role = EXCLUDED.role, assigned_account_ids = EXCLUDED.assigned_account_ids,
+                             security_warning_acknowledged = TRUE, status = 'ACTIVE'`,
+              [req.user.id, inv.accepted_by_user_id, inv.proposed_role, inv.assigned_account_ids]
+            );
+
+            await pool.query(
+              `INSERT INTO notifications (user_id, title, body) VALUES ($1, $2, $3)`,
+              [
+                inv.accepted_by_user_id,
+                'Access Approved',
+                `${req.user.displayName} approved your ${inv.proposed_role} access on SocialHQ.`
+              ]
+            );
+
+            await logAudit({
+              ownerId: req.user.id,
+              actorId: req.user.id,
+              actorLabel: `${req.user.displayName} (Owner)`,
+              action: 'MANAGER_ACCESS_GRANTED',
+              targetResource: `${inv.referral_code} (${inv.proposed_role})`,
+              ip: req.ip
+            });
+
+            res.json({ status: 'APPROVED' });
+          });
+
+          module.exports = router;
+          EOF
+
+          cat << 'EOF' > backend/src/routes/team.js
+          const express = require('express');
+          const { pool, logAudit } = require('../db');
+          const { authenticate } = require('../middleware/auth');
+
+          const router = express.Router();
+
+          router.get('/', authenticate, async (req, res) => {
+            if (req.user.accountType === 'OWNER') {
+              const result = await pool.query(
+                `SELECT tm.id, tm.role, tm.assigned_account_ids, tm.status, tm.approved_at,
+                        u.id AS manager_id, u.display_name, u.email, u.phone
+                 FROM team_memberships tm
+                 JOIN users u ON u.id = tm.manager_id
+                 WHERE tm.owner_id = $1 AND tm.status = 'ACTIVE'
+                 ORDER BY tm.approved_at DESC`,
+                [req.user.id]
+              );
+              return res.json({ members: result.rows });
+            }
+
+            const result = await pool.query(
+              `SELECT tm.id, tm.owner_id, tm.role, tm.assigned_account_ids, tm.status,
+                      u.display_name AS owner_name, u.email AS owner_email
+               FROM team_memberships tm
+               JOIN users u ON u.id = tm.owner_id
+               WHERE tm.manager_id = $1 AND tm.status = 'ACTIVE'`,
+              [req.user.id]
+            );
+            res.json({ workspaces: result.rows });
+          });
+
+          router.patch('/:membershipId', authenticate, async (req, res) => {
+            const { role, assignedAccountIds } = req.body;
+            if (role && !['ADMIN', 'MANAGER', 'VIEWER'].includes(role)) {
+              return res.status(400).json({ error: 'Invalid role.' });
+            }
+
+            const memRes = await pool.query('SELECT * FROM team_memberships WHERE id = $1', [req.params.membershipId]);
+            if (memRes.rows.length === 0) return res.status(404).json({ error: 'Team membership not found.' });
+            const target = memRes.rows[0];
+
+            if (req.user.accountType === 'OWNER') {
+              if (target.owner_id !== req.user.id) return res.status(403).json({ error: 'Access denied.' });
+            } else {
+              const callerAdmin = await pool.query(
+                `SELECT role FROM team_memberships WHERE owner_id = $1 AND manager_id = $2 AND status = 'ACTIVE'`,
+                [target.owner_id, req.user.id]
+              );
+              if (callerAdmin.rows.length === 0 || callerAdmin.rows[0].role !== 'ADMIN') {
+                return res.status(403).json({ error: 'Only Owners or workspace Admins can modify team permissions.' });
+              }
+            }
+
+            const nextRole = role || target.role;
+            const nextAccounts = Array.isArray(assignedAccountIds) ? assignedAccountIds : target.assigned_account_ids;
+
+            await pool.query(
+              'UPDATE team_memberships SET role = $1, assigned_account_ids = $2 WHERE id = $3',
+              [nextRole, nextAccounts, target.id]
+            );
+
+            await logAudit({
+              ownerId: target.owner_id,
+              actorId: req.user.id,
+              actorLabel: `${req.user.displayName} (${req.user.accountType})`,
+              action: 'MANAGER_PERMISSIONS_UPDATED',
+              targetResource: `Membership ${target.id} -> ${nextRole}`,
+              ip: req.ip
+            });
+
+            res.json({ updated: true, role: nextRole, assignedAccountIds: nextAccounts });
+          });
+
+          router.delete('/:membershipId', authenticate, async (req, res) => {
+            const memRes = await pool.query('SELECT * FROM team_memberships WHERE id = $1', [req.params.membershipId]);
+            if (memRes.rows.length === 0) return res.status(404).json({ error: 'Membership not found.' });
+            const target = memRes.rows[0];
+
+            if (req.user.accountType === 'OWNER') {
+              if (target.owner_id !== req.user.id) return res.status(403).json({ error: 'Access denied.' });
+            } else {
+              const callerAdmin = await pool.query(
+                `SELECT role FROM team_memberships WHERE owner_id = $1 AND manager_id = $2 AND status = 'ACTIVE'`,
+                [target.owner_id, req.user.id]
+              );
+              if (callerAdmin.rows.length === 0 || callerAdmin.rows[0].role !== 'ADMIN') {
+                return res.status(403).json({ error: 'Only Owners or workspace Admins can revoke team members.' });
+              }
+            }
+
+            await pool.query("UPDATE team_memberships SET status = 'REVOKED' WHERE id = $1", [target.id]);
+
+            await logAudit({
+              ownerId: target.owner_id,
+              actorId: req.user.id,
+              actorLabel: `${req.user.displayName} (${req.user.accountType})`,
+              action: 'MANAGER_ACCESS_REVOKED',
+              targetResource: `Manager ${target.manager_id}`,
+              ip: req.ip
+            });
+
+            res.json({ revoked: true });
+          });
+
+          module.exports = router;
+          EOF
+
+          cat << 'EOF' > backend/src/routes/logs.js
+          const express = require('express');
+          const { pool } = require('../db');
+          const { authenticate } = require('../middleware/auth');
+
+          const router = express.Router();
+
+          router.get('/', authenticate, async (req, res) => {
+            if (req.user.accountType !== 'OWNER') {
+              return res.status(403).json({ error: 'Audit logs are restricted to Account Owners.' });
+            }
+            const result = await pool.query(
+              `SELECT id, actor_label, action, target_resource, metadata, ip_address, created_at
+               FROM audit_logs WHERE owner_id = $1 ORDER BY created_at DESC LIMIT 100`,
+              [req.user.id]
+            );
+            res.json({ logs: result.rows });
+          });
+
+          router.get('/notifications', authenticate, async (req, res) => {
+            const result = await pool.query(
+              `SELECT id, title, body, is_read, created_at
+               FROM notifications WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`,
+              [req.user.id]
+            );
+            res.json({ notifications: result.rows });
+          });
+
+          module.exports = router;
+          EOF
+
+          cat << 'EOF' > backend/src/server.js
+          require('dotenv').config();
+          const path = require('path');
+          const express = require('express');
+          const helmet = require('helmet');
+          const cors = require('cors');
+          const { apiLimiter } = require('./middleware/rateLimit');
+
+          const authRoutes = require('./routes/auth');
+          const accountRoutes = require('./routes/accounts');
+          const invitationRoutes = require('./routes/invitations');
+          const teamRoutes = require('./routes/team');
+          const logRoutes = require('./routes/logs');
+
+          const app = express();
+
+          app.use(helmet({ contentSecurityPolicy: false }));
+          app.use(cors());
+          app.use(express.json({ limit: '1mb' }));
+          app.use('/api', apiLimiter);
+
+          app.use('/api/auth', authRoutes);
+          app.use('/api/accounts', accountRoutes);
+          app.use('/api/invitations', invitationRoutes);
+          app.use('/api/team', teamRoutes);
+          app.use('/api/logs', logRoutes);
+
+          app.get('/api/health', (req, res) => {
+            res.json({ status: 'OK', service: 'SocialHQ API', timestamp: new Date().toISOString() });
+          });
+
+          app.use('/portal', express.static(path.join(__dirname, '../public/portal')));
+          app.get('/', (req, res) => res.redirect('/portal/'));
+
+          const PORT = process.env.PORT || 4000;
+          app.listen(PORT, () => {
+            console.log(`SocialHQ Backend & Manager Portal listening on port ${PORT}`);
+          });
+          EOF
+
+          # ==============================================================================
+          # 4. BROWSER-BASED MANAGER PORTAL
+          # ==============================================================================
+          cat << 'EOF' > backend/public/portal/index.html
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="UTF-8" />
+            <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+            <title>SocialHQ — Manager Web Portal</title>
+            <link rel="stylesheet" href="/portal/style.css" />
+          </head>
+          <body>
+            <header class="topbar">
+              <div class="brand">
+                <span class="dot"></span>
+                <h1>SOCIAL<span class="accent">HQ</span> <small>MANAGER PORTAL</small></h1>
+              </div>
+              <button id="logoutBtn" class="btn-ghost hidden">Sign Out</button>
+            </header>
+
+            <main class="container">
+              <section id="inviteCard" class="card border-crimson hidden">
+                <div class="badge">SECURE INVITATION</div>
+                <h2 id="inviteHeadline">Workspace Invitation</h2>
+                <p id="inviteDetails" class="muted"></p>
+                <div id="inviteAuthNotice" class="notice">
+                  Sign in or create a free browser Manager account below to accept or decline this invitation.
+                </div>
+                <div id="inviteActionRow" class="row hidden">
+                  <button id="acceptInviteBtn" class="btn-primary">Accept Invitation</button>
+                  <button id="declineInviteBtn" class="btn-danger">Decline</button>
+                </div>
+              </section>
+
+              <section id="authSection" class="card">
+                <div class="tabs">
+                  <button id="tabLogin" class="tab active">Manager Sign In</button>
+                  <button id="tabRegister" class="tab">Create Manager Login</button>
+                </div>
+
+                <form id="authForm">
+                  <div id="nameGroup" class="field hidden">
+                    <label>Full Name / Alias</label>
+                    <input type="text" id="displayName" placeholder="Alex Mercer" />
+                  </div>
+                  <div class="field">
+                    <label>Email Address</label>
+                    <input type="email" id="email" required placeholder="manager@example.com" />
+                  </div>
+                  <div id="phoneGroup" class="field hidden">
+                    <label>Phone Number (Optional for SMS Verification)</label>
+                    <input type="tel" id="phone" placeholder="+15551234567" />
+                  </div>
+                  <div class="field">
+                    <label>Password (Min 10 characters)</label>
+                    <input type="password" id="password" required minlength="10" placeholder="••••••••••••" />
+                  </div>
+                  <button type="submit" id="authSubmitBtn" class="btn-primary full">Sign In to Portal</button>
+                </form>
+                <p id="authFeedback" class="feedback"></p>
+              </section>
+
+              <section id="verifySection" class="card border-purple hidden">
+                <h3>Verify Your Contact</h3>
+                <p class="muted">Enter the 6-digit code sent to your email or phone to activate invitation acceptance.</p>
+                <div class="row">
+                  <input type="text" id="verifyCode" maxlength="6" placeholder="123456" />
+                  <button id="verifySubmitBtn" class="btn-primary">Verify</button>
+                </div>
+                <p id="verifyFeedback" class="feedback"></p>
+              </section>
+
+              <section id="dashboardSection" class="hidden">
+                <div class="card">
+                  <div class="row-between">
+                    <div>
+                      <h2 id="managerWelcome">Welcome</h2>
+                      <p class="muted">Browser Session • Zero Password/Token Exposure Enabled</p>
+                    </div>
+                    <span class="badge-purple">BROWSER PORTAL</span>
+                  </div>
+
+                  <div class="referral-bar">
+                    <input type="text" id="manualCodeInput" placeholder="Have a Referral Code? e.g. SHQ-A1B2C3" />
+                    <button id="lookupCodeBtn" class="btn-secondary">Check Code</button>
+                  </div>
+                </div>
+
+                <h3 class="section-title">Assigned Social Accounts</h3>
+                <div id="accountsGrid" class="grid"></div>
+
+                <h3 class="section-title">Notifications</h3>
+                <div id="notificationsList" class="card"></div>
+              </section>
+            </main>
+
+            <script src="/portal/app.js"></script>
+          </body>
+          </html>
+          EOF
+
+          cat << 'EOF' > backend/public/portal/style.css
+          :root {
+            --bg: #07070B;
+            --surface: #111119;
+            --surface-alt: #181824;
+            --crimson: #DC143C;
+            --purple: #8A2BE2;
+            --text: #F4F4F8;
+            --muted: #9898B0;
+            --border: #262638;
+          }
+
+          * { box-sizing: border-box; margin: 0; padding: 0; }
+          body {
+            background: var(--bg);
+            color: var(--text);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            line-height: 1.5;
+          }
+
+          .topbar {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 16px 20px;
+            background: var(--surface);
+            border-bottom: 1px solid var(--border);
+          }
+
+          .brand { display: flex; align-items: center; gap: 10px; }
+          .dot {
+            width: 12px; height: 12px; border-radius: 50%;
+            background: linear-gradient(135deg, var(--crimson), var(--purple));
+            box-shadow: 0 0 12px var(--crimson);
+          }
+          h1 { font-size: 1.15rem; letter-spacing: 1px; }
+          h1 .accent { color: var(--crimson); }
+          h1 small { font-size: 0.65rem; color: var(--purple); margin-left: 6px; }
+
+          .container { max-width: 760px; margin: 24px auto; padding: 0 16px; }
+          .card {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 14px;
+            padding: 20px;
+            margin-bottom: 18px;
+          }
+          .border-crimson { border-color: var(--crimson); }
+          .border-purple { border-color: var(--purple); }
+
+          .badge, .badge-purple {
+            display: inline-block;
+            font-size: 0.7rem;
+            font-weight: 700;
+            padding: 4px 10px;
+            border-radius: 999px;
+            margin-bottom: 10px;
+          }
+          .badge { background: rgba(220, 20, 60, 0.18); color: #FF5C7C; border: 1px solid var(--crimson); }
+          .badge-purple { background: rgba(138, 43, 226, 0.2); color: #C58AFF; border: 1px solid var(--purple); }
+
+          .tabs { display: flex; gap: 8px; margin-bottom: 18px; }
+          .tab {
+            flex: 1; padding: 10px; background: var(--surface-alt); color: var(--muted);
+            border: 1px solid var(--border); border-radius: 8px; cursor: pointer; font-weight: 600;
+          }
+          .tab.active {
+            background: linear-gradient(135deg, var(--crimson), var(--purple));
+            color: #fff; border: none;
+          }
+
+          .field { margin-bottom: 14px; }
+          .field label { display: block; font-size: 0.82rem; color: var(--muted); margin-bottom: 6px; }
+          input {
+            width: 100%; padding: 12px; border-radius: 8px;
+            border: 1px solid var(--border); background: var(--bg); color: var(--text);
+          }
+          input:focus { outline: none; border-color: var(--purple); }
+
+          button { cursor: pointer; font-weight: 600; border-radius: 8px; border: none; padding: 11px 16px; }
+          .btn-primary { background: linear-gradient(135deg, var(--crimson), var(--purple)); color: #fff; }
+          .btn-secondary { background: var(--surface-alt); color: var(--text); border: 1px solid var(--border); }
+          .btn-danger { background: #3A121C; color: #FF6B88; border: 1px solid var(--crimson); }
+          .btn-ghost { background: transparent; color: var(--muted); border: 1px solid var(--border); }
+          .full { width: 100%; }
+
+          .row { display: flex; gap: 10px; margin-top: 12px; }
+          .row-between { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+          .referral-bar { display: flex; gap: 8px; margin-top: 14px; }
+          .section-title { margin: 20px 0 10px; font-size: 0.95rem; text-transform: uppercase; letter-spacing: 1px; color: var(--muted); }
+
+          .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 14px; }
+          .account-card {
+            background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px;
+          }
+          .api-note {
+            font-size: 0.78rem; color: #C58AFF; background: rgba(138,43,226,0.12);
+            padding: 8px; border-radius: 8px; margin-top: 10px;
+          }
+          .muted { color: var(--muted); font-size: 0.88rem; }
+          .notice { background: var(--surface-alt); padding: 10px; border-radius: 8px; font-size: 0.84rem; margin-top: 10px; }
+          .feedback { margin-top: 10px; font-size: 0.85rem; color: #FF6B88; }
+          .hidden { display: none !important; }
+          EOF
+
+          cat << 'EOF' > backend/public/portal/app.js
+          const state = {
+            token: localStorage.getItem('shq_manager_token') || null,
+            user: JSON.parse(localStorage.getItem('shq_manager_user') || 'null'),
+            mode: 'LOGIN',
+            inviteToken: new URLSearchParams(window.location.search).get('token'),
+            inviteCode: new URLSearchParams(window.location.search).get('code')
+          };
+
+          async function api(path, options = {}) {
+            const headers = {
+              'Content-Type': 'application/json',
+              'X-Client-Platform': 'WEB_PORTAL',
+              ...(options.headers || {})
+            };
+            if (state.token) headers.Authorization = `Bearer ${state.token}`;
+            const res = await fetch(`/api${path}`, { ...options, headers });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Request failed');
+            return data;
+          }
+
+          function setAuthMode(mode) {
+            state.mode = mode;
+            document.getElementById('tabLogin').classList.toggle('active', mode === 'LOGIN');
+            document.getElementById('tabRegister').classList.toggle('active', mode === 'REGISTER');
+            document.getElementById('nameGroup').classList.toggle('hidden', mode === 'LOGIN');
+            document.getElementById('phoneGroup').classList.toggle('hidden', mode === 'LOGIN');
+            document.getElementById('authSubmitBtn').textContent =
+              mode === 'LOGIN' ? 'Sign In to Portal' : 'Create Manager Account';
+          }
+
+          document.getElementById('tabLogin').onclick = () => setAuthMode('LOGIN');
+          document.getElementById('tabRegister').onclick = () => setAuthMode('REGISTER');
+
+          async function loadInvitationBanner() {
+            if (!state.inviteToken && !state.inviteCode) return;
+            try {
+              const query = state.inviteToken
+                ? `token=${encodeURIComponent(state.inviteToken)}`
+                : `code=${encodeURIComponent(state.inviteCode)}`;
+              const { invitation } = await api(`/invitations/lookup?${query}`);
+              const card = document.getElementById('inviteCard');
+              card.classList.remove('hidden');
+              document.getElementById('inviteHeadline').textContent =
+                `Invitation from ${invitation.owner_name}`;
+              document.getElementById('inviteDetails').textContent =
+                `Role Offered: ${invitation.proposed_role} • Referral Code: ${invitation.referral_code}`;
+
+              if (state.token) {
+                document.getElementById('inviteAuthNotice').classList.add('hidden');
+                document.getElementById('inviteActionRow').classList.remove('hidden');
+              }
+            } catch (err) {
+              const card = document.getElementById('inviteCard');
+              card.classList.remove('hidden');
+              document.getElementById('inviteHeadline').textContent = 'Invitation Unavailable';
+              document.getElementById('inviteDetails').textContent = err.message;
+            }
+          }
+
+          document.getElementById('authForm').onsubmit = async (e) => {
+            e.preventDefault();
+            const feedback = document.getElementById('authFeedback');
+            feedback.textContent = '';
+            try {
+              const endpoint = state.mode === 'LOGIN' ? '/auth/login' : '/auth/register';
+              const payload = {
+                email: document.getElementById('email').value,
+                password: document.getElementById('password').value
+              };
+              if (state.mode === 'REGISTER') {
+                payload.displayName = document.getElementById('displayName').value;
+                payload.phone = document.getElementById('phone').value;
+                payload.accountType = 'MANAGER';
+              }
+              const data = await api(endpoint, { method: 'POST', body: JSON.stringify(payload) });
+              state.token = data.token;
+              state.user = data.user;
+              localStorage.setItem('shq_manager_token', data.token);
+              localStorage.setItem('shq_manager_user', JSON.stringify(data.user));
+              renderApp();
+            } catch (err) {
+              feedback.textContent = err.message;
+            }
+          };
+
+          document.getElementById('verifySubmitBtn').onclick = async () => {
+            const code = document.getElementById('verifyCode').value;
+            try {
+              await api('/auth/verify-contact', {
+                method: 'POST',
+                body: JSON.stringify({ code, channel: 'EMAIL' })
+              });
+              state.user.emailVerified = true;
+              localStorage.setItem('shq_manager_user', JSON.stringify(state.user));
+              renderApp();
+            } catch (err) {
+              document.getElementById('verifyFeedback').textContent = err.message;
+            }
+          };
+
+          async function respondInvite(decision) {
+            try {
+              await api('/invitations/respond', {
+                method: 'POST',
+                body: JSON.stringify({
+                  token: state.inviteToken,
+                  code: state.inviteCode,
+                  decision
+                })
+              });
+              alert(
+                decision === 'ACCEPT'
+                  ? 'Invitation accepted! The Account Owner has been notified to approve your access.'
+                  : 'Invitation declined.'
+              );
+              document.getElementById('inviteCard').classList.add('hidden');
+              loadDashboardData();
+            } catch (err) {
+              alert(err.message);
+            }
+          }
+
+          document.getElementById('acceptInviteBtn').onclick = () => respondInvite('ACCEPT');
+          document.getElementById('declineInviteBtn').onclick = () => respondInvite('DECLINE');
+
+          document.getElementById('lookupCodeBtn').onclick = () => {
+            const code = document.getElementById('manualCodeInput').value.trim();
+            if (!code) return;
+            state.inviteCode = code;
+            state.inviteToken = null;
+            loadInvitationBanner();
+          };
+
+          document.getElementById('logoutBtn').onclick = async () => {
+            try { await api('/auth/logout', { method: 'POST' }); } catch (_) {}
+            localStorage.removeItem('shq_manager_token');
+            localStorage.removeItem('shq_manager_user');
+            state.token = null;
+            state.user = null;
+            renderApp();
+          };
+
+          async function loadDashboardData() {
+            const [{ accounts }, { notifications }] = await Promise.all([
+              api('/accounts'),
+              api('/logs/notifications')
+            ]);
+
+            const grid = document.getElementById('accountsGrid');
+            if (accounts.length === 0) {
+              grid.innerHTML = `<div class="card"><p class="muted">No approved social accounts assigned yet. Once an Owner approves your access, permitted accounts appear here.</p></div>`;
+            } else {
+              grid.innerHTML = accounts
+                .map(
+                  (acc) => `
+                <div class="account-card">
+                  <div class="row-between">
+                    <strong>${acc.platform}</strong>
+                    <span class="badge-purple">${acc.manager_role}</span>
+                  </div>
+                  <p style="margin:6px 0;font-size:1.05rem;">${acc.handle}</p>
+                  <p class="muted">Owner: ${acc.owner_name}</p>
+                  <p class="muted" style="margin-top:8px;">Metrics: ${JSON.stringify(acc.metrics_snapshot)}</p>
+                  <div class="api-note">${acc.capabilities?.apiNotice || ''}</div>
+                  ${
+                    acc.manager_role !== 'VIEWER'
+                      ? `<button class="btn-secondary full" style="margin-top:10px;" onclick="syncAccount('${acc.id}')">Sync Official Stats</button>`
+                      : `<p class="muted" style="margin-top:8px;font-size:0.78rem;">Read-Only VIEWER access</p>`
+                  }
+                </div>`
+                )
+                .join('');
+            }
+
+            const notifEl = document.getElementById('notificationsList');
+            notifEl.innerHTML =
+              notifications.length === 0
+                ? '<p class="muted">No notifications yet.</p>'
+                : notifications
+                    .map(
+                      (n) => `<div style="padding:8px 0;border-bottom:1px solid #262638;">
+                        <strong>${n.title}</strong>
+                        <p class="muted">${n.body}</p>
+                      </div>`
+                    )
+                    .join('');
+          }
+
+          window.syncAccount = async (id) => {
+            try {
+              await api(`/accounts/${id}/sync`, { method: 'POST' });
+              loadDashboardData();
+            } catch (err) {
+              alert(err.message);
+            }
+          };
+
+          function renderApp() {
+            const loggedIn = Boolean(state.token && state.user);
+            document.getElementById('authSection').classList.toggle('hidden', loggedIn);
+            document.getElementById('logoutBtn').classList.toggle('hidden', !loggedIn);
+            document.getElementById('dashboardSection').classList.toggle('hidden', !loggedIn);
+
+            if (loggedIn) {
+              document.getElementById('managerWelcome').textContent = `Welcome, ${state.user.displayName}`;
+              const needsVerify = !state.user.emailVerified && !state.user.phoneVerified;
+              document.getElementById('verifySection').classList.toggle('hidden', !needsVerify);
+              loadDashboardData();
+            } else {
+              document.getElementById('verifySection').classList.add('hidden');
+            }
+            loadInvitationBanner();
+          }
+
+          renderApp();
+          EOF
+
+          # ==============================================================================
+          # 5. ANDROID STUDIO PROJECT (GRADLE, MANIFEST, RESOURCES, KOTLIN)
+          # ==============================================================================
+          cat << 'EOF' > android/settings.gradle.kts
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "SocialHQ"
+          include(":app")
+          EOF
+
+          cat << 'EOF' > android/build.gradle.kts
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          cat << 'EOF' > android/gradle.properties
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          android.nonTransitiveRClass=true
+          EOF
+
+          cat << 'EOF' > android/app/build.gradle.kts
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.socialhq.app"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.socialhq.app"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0.0"
+
+                  buildConfigField("String", "API_BASE_URL", "\"https://api.socialhq.example.com\"")
+              }
+
+              signingConfigs {
+                  create("release") {
+                      val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+                      if (!keystorePath.isNullOrBlank()) {
+                          storeFile = file(keystorePath)
+                          storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                          keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+                          keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+                      }
+                  }
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = true
+                      isShrinkResources = true
+                      proguardFiles(
+                          getDefaultProguardFile("proguard-android-optimize.txt"),
+                          "proguard-rules.pro"
+                      )
+                      val hasReleaseKey = !System.getenv("ANDROID_KEYSTORE_PATH").isNullOrBlank()
+                      signingConfig = if (hasReleaseKey) {
+                          signingConfigs.getByName("release")
+                      } else {
+                          signingConfigs.getByName("debug")
+                      }
+                  }
+                  debug {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              buildFeatures {
+                  viewBinding = true
+                  buildConfig = true
+              }
+
+              lint {
+                  checkReleaseBuilds = false
+                  abortOnError = false
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("com.google.android.material:material:1.12.0")
+              implementation("androidx.constraintlayout:constraintlayout:2.1.4")
+              implementation("androidx.fragment:fragment-ktx:1.8.2")
+              implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.4")
+              implementation("androidx.recyclerview:recyclerview:1.3.2")
+              implementation("androidx.security:security-crypto:1.1.0-alpha06")
+              implementation("androidx.browser:browser:1.8.0")
+
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+              implementation("com.squareup.retrofit2:retrofit:2.11.0")
+              implementation("com.squareup.retrofit2:converter-gson:2.11.0")
+              implementation("com.squareup.okhttp3:okhttp:4.12.0")
+          }
+          EOF
+
+          cat << 'EOF' > android/app/proguard-rules.pro
+          -keep class com.socialhq.app.data.** { *; }
+          -dontwarn retrofit2.**
+          -keepattributes Signature,InnerClasses,EnclosingMethod
+          EOF
+
+          cat << 'EOF' > android/app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+              <application
+                  android:name=".SocialHQApp"
+                  android:allowBackup="false"
+                  android:icon="@android:drawable/ic_lock_lock"
+                  android:label="@string/app_name"
+                  android:roundIcon="@android:drawable/ic_lock_lock"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.SocialHQ"
+                  android:usesCleartextTraffic="false">
+
+                  <activity
+                      android:name=".ui.AuthActivity"
+                      android:exported="true"
+                      android:screenOrientation="portrait">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <activity
+                      android:name=".ui.MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask">
+                      <intent-filter>
+                          <action android:name="android.intent.action.VIEW" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <category android:name="android.intent.category.BROWSABLE" />
+                          <data
+                              android:scheme="socialhq"
+                              android:host="oauth-complete" />
+                      </intent-filter>
+                  </activity>
+              </application>
+
+          </manifest>
+          EOF
+
+          cat << 'EOF' > android/app/src/main/res/values/colors.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="shq_black">#06060A</color>
+              <color name="shq_surface">#101018</color>
+              <color name="shq_surface_elevated">#181826</color>
+              <color name="shq_crimson">#DC143C</color>
+              <color name="shq_crimson_dark">#8B0023</color>
+              <color name="shq_purple">#8A2BE2</color>
+              <color name="shq_purple_glow">#B86BFF</color>
+              <color name="shq_text_primary">#F5F5FA</color>
+              <color name="shq_text_secondary">#9999B3</color>
+              <color name="shq_stroke">#27273A</color>
+              <color name="shq_success">#10B981</color>
+          </resources>
+          EOF
+
+          cat << 'EOF' > android/app/src/main/res/values/strings.xml
+          <resources>
+              <string name="app_name">SocialHQ</string>
+              <string name="security_warning_exact">SECURITY WARNING: Only add people you personally know and trust. Managers may be able to access sensitive account information and perform actions on your behalf. Carefully review permissions before approving access.</string>
+          </resources>
+          EOF
+
+          cat << 'EOF' > android/app/src/main/res/values/themes.xml
+          <resources>
+              <style name="Theme.SocialHQ" parent="Theme.Material3.Dark.NoActionBar">
+                  <item name="android:windowBackground">@color/shq_black</item>
+                  <item name="colorPrimary">@color/shq_crimson</item>
+                  <item name="colorSecondary">@color/shq_purple</item>
+                  <item name="colorSurface">@color/shq_surface</item>
+                  <item name="android:statusBarColor">@color/shq_black</item>
+                  <item name="android:navigationBarColor">@color/shq_surface</item>
+              </style>
+          </resources>
+          EOF
+
+          cat << 'EOF' > android/app/src/main/res/drawable/bg_card_cyber.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+              <solid android:color="@color/shq_surface" />
+              <corners android:radius="16dp" />
+              <stroke android:width="1dp" android:color="@color/shq_stroke" />
+          </shape>
+          EOF
+
+          cat << 'EOF' > android/app/src/main/res/drawable/bg_gradient_crimson_purple.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+              <gradient
+                  android:angle="135"
+                  android:startColor="@color/shq_crimson"
+                  android:endColor="@color/shq_purple"
+                  android:type="linear" />
+              <corners android:radius="14dp" />
+          </shape>
+          EOF
+
+          cat << 'EOF' > android/app/src/main/res/drawable/ic_shield_warning.xml
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp"
+              android:height="24dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="#DC143C"
+                  android:pathData="M12,1L3,5v6c0,5.55 3.84,10.74 9,12c5.16,-1.26 9,-6.45 9,-12V5L12,1zM13,17h-2v-2h2V17zM13,13h-2V7h2V13z" />
+          </vector>
+          EOF
+
+          cat << 'EOF' > android/app/src/main/res/menu/bottom_nav_menu.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <menu xmlns:android="http://schemas.android.com/apk/res/android">
+              <item
+                  android:id="@+id/nav_dashboard"
+                  android:icon="@android:drawable/ic_menu_compass"
+                  android:title="Command" />
+              <item
+                  android:id="@+id/nav_accounts"
+                  android:icon="@android:drawable/ic_menu_share"
+                  android:title="Accounts" />
+              <item
+                  android:id="@+id/nav_team"
+                  android:icon="@android:drawable/ic_menu_myplaces"
+                  android:title="Team" />
+              <item
+                  android:id="@+id/nav_logs"
+                  android:icon="@android:drawable/ic_menu_recent_history"
+                  android:title="Audit" />
+          </menu>
+          EOF
+
+          cat << 'EOF' > android/app/src/main/res/layout/activity_auth.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="@color/shq_black"
+              android:padding="24dp">
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="vertical">
+
+                  <TextView
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="24dp"
+                      android:text="SOCIALHQ"
+                      android:textColor="@color/shq_text_primary"
+                      android:textSize="32sp"
+                      android:textStyle="bold"
+                      android:letterSpacing="0.12" />
+
+                  <TextView
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:text="OWNER COMMAND CENTER • ZERO-PASSWORD OAUTH"
+                      android:textColor="@color/shq_purple_glow"
+                      android:textSize="12sp"
+                      android:textStyle="bold" />
+
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="28dp"
+                      android:background="@drawable/bg_card_cyber"
+                      android:orientation="vertical"
+                      android:padding="20dp">
+
+                      <com.google.android.material.textfield.TextInputLayout
+                          android:id="@+id/layoutDisplayName"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:hint="Owner Display Name"
+                          android:visibility="gone">
+                          <com.google.android.material.textfield.TextInputEditText
+                              android:id="@+id/etDisplayName"
+                              android:layout_width="match_parent"
+                              android:layout_height="wrap_content"
+                              android:textColor="@color/shq_text_primary" />
+                      </com.google.android.material.textfield.TextInputLayout>
+
+                      <com.google.android.material.textfield.TextInputLayout
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="12dp"
+                          android:hint="Owner Email">
+                          <com.google.android.material.textfield.TextInputEditText
+                              android:id="@+id/etEmail"
+                              android:layout_width="match_parent"
+                              android:layout_height="wrap_content"
+                              android:inputType="textEmailAddress"
+                              android:textColor="@color/shq_text_primary" />
+                      </com.google.android.material.textfield.TextInputLayout>
+
+                      <com.google.android.material.textfield.TextInputLayout
+                          android:id="@+id/layoutPhone"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="12dp"
+                          android:hint="Phone Number (Optional)"
+                          android:visibility="gone">
+                          <com.google.android.material.textfield.TextInputEditText
+                              android:id="@+id/etPhone"
+                              android:layout_width="match_parent"
+                              android:layout_height="wrap_content"
+                              android:inputType="phone"
+                              android:textColor="@color/shq_text_primary" />
+                      </com.google.android.material.textfield.TextInputLayout>
+
+                      <com.google.android.material.textfield.TextInputLayout
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="12dp"
+                          android:hint="Password (Min 10 chars)">
+                          <com.google.android.material.textfield.TextInputEditText
+                              android:id="@+id/etPassword"
+                              android:layout_width="match_parent"
+                              android:layout_height="wrap_content"
+                              android:inputType="textPassword"
+                              android:textColor="@color/shq_text_primary" />
+                      </com.google.android.material.textfield.TextInputLayout>
+
+                      <Button
+                          android:id="@+id/btnSubmitAuth"
+                          android:layout_width="match_parent"
+                          android:layout_height="52dp"
+                          android:layout_marginTop="20dp"
+                          android:background="@drawable/bg_gradient_crimson_purple"
+                          android:text="SIGN IN AS OWNER"
+                          android:textColor="@color/shq_text_primary"
+                          android:textStyle="bold" />
+
+                      <Button
+                          android:id="@+id/btnToggleMode"
+                          style="@style/Widget.Material3.Button.TextButton"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="8dp"
+                          android:text="Need an Owner account? Create Account"
+                          android:textColor="@color/shq_purple_glow" />
+
+                      <ProgressBar
+                          android:id="@+id/authProgress"
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:layout_gravity="center"
+                          android:layout_marginTop="10dp"
+                          android:visibility="gone" />
+
+                      <TextView
+                          android:id="@+id/tvAuthError"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="8dp"
+                          android:textColor="@color/shq_crimson" />
+                  </LinearLayout>
+              </LinearLayout>
+          </ScrollView>
+          EOF
+
+          cat << 'EOF' > android/app/src/main/res/layout/activity_main.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <androidx.constraintlayout.widget.ConstraintLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:app="http://schemas.android.com/apk/res-auto"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="@color/shq_black">
+
+              <FrameLayout
+                  android:id="@+id/fragmentContainer"
+                  android:layout_width="0dp"
+                  android:layout_height="0dp"
+                  app:layout_constraintBottom_toTopOf="@id/bottomNav"
+                  app:layout_constraintEnd_toEndOf="parent"
+                  app:layout_constraintStart_toStartOf="parent"
+                  app:layout_constraintTop_toTopOf="parent" />
+
+              <com.google.android.material.bottomnavigation.BottomNavigationView
+                  android:id="@+id/bottomNav"
+                  android:layout_width="0dp"
+                  android:layout_height="wrap_content"
+                  android:background="@color/shq_surface"
+                  app:itemIconTint="@color/shq_crimson"
+                  app:itemTextColor="@color/shq_text_primary"
+                  app:layout_constraintBottom_toBottomOf="parent"
+                  app:layout_constraintEnd_toEndOf="parent"
+                  app:layout_constraintStart_toStartOf="parent"
+                  app:menu="@menu/bottom_nav_menu" />
+
+          </androidx.constraintlayout.widget.ConstraintLayout>
+          EOF
+
+          cat << 'EOF' > android/app/src/main/res/layout/fragment_dashboard.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="@color/shq_black"
+              android:padding="18dp">
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="vertical">
+
+                  <TextView
+                      android:id="@+id/tvWelcomeOwner"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:text="COMMAND HUD"
+                      android:textColor="@color/shq_text_primary"
+                      android:textSize="24sp"
+                      android:textStyle="bold" />
+
+                  <TextView
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:text="Official OAuth Vault &amp; Team Governance"
+                      android:textColor="@color/shq_purple_glow"
+                      android:textSize="12sp" />
+
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="16dp"
+                      android:orientation="horizontal"
+                      android:weightSum="2">
+
+                      <LinearLayout
+                          android:layout_width="0dp"
+                          android:layout_height="wrap_content"
+                          android:layout_marginEnd="6dp"
+                          android:layout_weight="1"
+                          android:background="@drawable/bg_card_cyber"
+                          android:orientation="vertical"
+                          android:padding="16dp">
+                          <TextView
+                              android:id="@+id/tvConnectedCount"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:text="0"
+                              android:textColor="@color/shq_crimson"
+                              android:textSize="28sp"
+                              android:textStyle="bold" />
+                          <TextView
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:text="Connected Accounts"
+                              android:textColor="@color/shq_text_secondary"
+                              android:textSize="12sp" />
+                      </LinearLayout>
+
+                      <LinearLayout
+                          android:layout_width="0dp"
+                          android:layout_height="wrap_content"
+                          android:layout_marginStart="6dp"
+                          android:layout_weight="1"
+                          android:background="@drawable/bg_card_cyber"
+                          android:orientation="vertical"
+                          android:padding="16dp">
+                          <TextView
+                              android:id="@+id/tvActiveManagersCount"
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:text="0"
+                              android:textColor="@color/shq_purple_glow"
+                              android:textSize="28sp"
+                              android:textStyle="bold" />
+                          <TextView
+                              android:layout_width="wrap_content"
+                              android:layout_height="wrap_content"
+                              android:text="Active Managers"
+                              android:textColor="@color/shq_text_secondary"
+                              android:textSize="12sp" />
+                      </LinearLayout>
+                  </LinearLayout>
+
+                  <Button
+                      android:id="@+id/btnQuickInvite"
+                      android:layout_width="match_parent"
+                      android:layout_height="52dp"
+                      android:layout_marginTop="16dp"
+                      android:background="@drawable/bg_gradient_crimson_purple"
+                      android:text="+ INVITE MANAGER (BROWSER PORTAL)"
+                      android:textColor="@color/shq_text_primary"
+                      android:textStyle="bold" />
+
+                  <TextView
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="20dp"
+                      android:text="SECURITY &amp; GOVERNANCE NOTIFICATIONS"
+                      android:textColor="@color/shq_text_secondary"
+                      android:textSize="12sp"
+                      android:textStyle="bold" />
+
+                  <TextView
+                      android:id="@+id/tvNotificationsFeed"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="8dp"
+                      android:background="@drawable/bg_card_cyber"
+                      android:padding="16dp"
+                      android:text="Loading notifications..."
+                      android:textColor="@color/shq_text_primary" />
+
+                  <Button
+                      android:id="@+id/btnSignOut"
+                      style="@style/Widget.Material3.Button.OutlinedButton"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="20dp"
+                      android:text="Sign Out of Session"
+                      android:textColor="@color/shq_crimson" />
+              </LinearLayout>
+          </ScrollView>
+          EOF
+
+          cat << 'EOF' > android/app/src/main/res/layout/fragment_accounts.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="@color/shq_black"
+              android:orientation="vertical"
+              android:padding="16dp">
+
+              <TextView
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:text="OFFICIAL OAUTH CONNECTIONS"
+                  android:textColor="@color/shq_text_primary"
+                  android:textSize="20sp"
+                  android:textStyle="bold" />
+
+              <TextView
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:layout_marginBottom="12dp"
+                  android:text="Connect via official provider OAuth. Passwords are never requested or stored."
+                  android:textColor="@color/shq_text_secondary"
+                  android:textSize="12sp" />
+
+              <androidx.recyclerview.widget.RecyclerView
+                  android:id="@+id/rvPlatforms"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent" />
+          </LinearLayout>
+          EOF
+
+          cat << 'EOF' > android/app/src/main/res/layout/item_social_account.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="wrap_content"
+              android:layout_marginBottom="12dp"
+              android:background="@drawable/bg_card_cyber"
+              android:orientation="vertical"
+              android:padding="16dp">
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="horizontal">
+                  <TextView
+                      android:id="@+id/tvPlatformName"
+                      android:layout_width="0dp"
+                      android:layout_height="wrap_content"
+                      android:layout_weight="1"
+                      android:text="Instagram"
+                      android:textColor="@color/shq_text_primary"
+                      android:textSize="17sp"
+                      android:textStyle="bold" />
+                  <TextView
+                      android:id="@+id/tvConnectionStatus"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:text="NOT CONNECTED"
+                      android:textColor="@color/shq_purple_glow"
+                      android:textSize="11sp"
+                      android:textStyle="bold" />
+              </LinearLayout>
+
+              <TextView
+                  android:id="@+id/tvHandleAndMetrics"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="4dp"
+                  android:textColor="@color/shq_text_primary"
+                  android:textSize="13sp" />
+
+              <TextView
+                  android:id="@+id/tvApiNotice"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="6dp"
+                  android:textColor="@color/shq_text_secondary"
+                  android:textSize="12sp" />
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="12dp"
+                  android:orientation="horizontal">
+                  <Button
+                      android:id="@+id/btnPrimaryAccountAction"
+                      android:layout_width="0dp"
+                      android:layout_height="42dp"
+                      android:layout_weight="1"
+                      android:background="@drawable/bg_gradient_crimson_purple"
+                      android:text="CONNECT OAUTH"
+                      android:textColor="@color/shq_text_primary"
+                      android:textSize="12sp" />
+                  <Button
+                      android:id="@+id/btnDisconnectAccount"
+                      style="@style/Widget.Material3.Button.OutlinedButton"
+                      android:layout_width="wrap_content"
+                      android:layout_height="42dp"
+                      android:layout_marginStart="8dp"
+                      android:text="DISCONNECT"
+                      android:textColor="@color/shq_crimson"
+                      android:textSize="12sp"
+                      android:visibility="gone" />
+              </LinearLayout>
+          </LinearLayout>
+          EOF
+
+          cat << 'EOF' > android/app/src/main/res/layout/fragment_team.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="@color/shq_black"
+              android:orientation="vertical"
+              android:padding="16dp">
+
+              <Button
+                  android:id="@+id/btnOpenInviteDialog"
+                  android:layout_width="match_parent"
+                  android:layout_height="50dp"
+                  android:background="@drawable/bg_gradient_crimson_purple"
+                  android:text="+ INVITE MANAGER"
+                  android:textColor="@color/shq_text_primary"
+                  android:textStyle="bold" />
+
+              <TextView
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="14dp"
+                  android:layout_marginBottom="8dp"
+                  android:text="INVITATIONS &amp; ACTIVE TEAM"
+                  android:textColor="@color/shq_text_secondary"
+                  android:textSize="12sp"
+                  android:textStyle="bold" />
+
+              <androidx.recyclerview.widget.RecyclerView
+                  android:id="@+id/rvTeam"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent" />
+          </LinearLayout>
+          EOF
+
+          cat << 'EOF' > android/app/src/main/res/layout/item_team_member.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="wrap_content"
+              android:layout_marginBottom="10dp"
+              android:background="@drawable/bg_card_cyber"
+              android:orientation="vertical"
+              android:padding="14dp">
+
+              <TextView
+                  android:id="@+id/tvMemberTitle"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:textColor="@color/shq_text_primary"
+                  android:textSize="15sp"
+                  android:textStyle="bold" />
+
+              <TextView
+                  android:id="@+id/tvMemberSubtitle"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="4dp"
+                  android:textColor="@color/shq_text_secondary"
+                  android:textSize="12sp" />
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="10dp"
+                  android:orientation="horizontal">
+                  <Button
+                      android:id="@+id/btnActionOne"
+                      android:layout_width="0dp"
+                      android:layout_height="40dp"
+                      android:layout_weight="1"
+                      android:background="@drawable/bg_gradient_crimson_purple"
+                      android:text="APPROVE"
+                      android:textColor="@color/shq_text_primary"
+                      android:textSize="12sp" />
+                  <Button
+                      android:id="@+id/btnActionTwo"
+                      style="@style/Widget.Material3.Button.OutlinedButton"
+                      android:layout_width="0dp"
+                      android:layout_height="40dp"
+                      android:layout_marginStart="8dp"
+                      android:layout_weight="1"
+                      android:text="REVOKE"
+                      android:textColor="@color/shq_crimson"
+                      android:textSize="12sp" />
+              </LinearLayout>
+          </LinearLayout>
+          EOF
+
+          cat << 'EOF' > android/app/src/main/res/layout/fragment_logs.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="@color/shq_black"
+              android:orientation="vertical"
+              android:padding="16dp">
+
+              <TextView
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:layout_marginBottom="10dp"
+                  android:text="IMMUTABLE AUDIT LOGS"
+                  android:textColor="@color/shq_text_primary"
+                  android:textSize="18sp"
+                  android:textStyle="bold" />
+
+              <androidx.recyclerview.widget.RecyclerView
+                  android:id="@+id/rvAuditLogs"
+                  android:layout_width="match_parent"
+                  android:layout_height="match_parent" />
+          </LinearLayout>
+          EOF
+
+          cat << 'EOF' > android/app/src/main/res/layout/item_audit_log.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="wrap_content"
+              android:layout_marginBottom="8dp"
+              android:background="@drawable/bg_card_cyber"
+              android:orientation="vertical"
+              android:padding="12dp">
+
+              <TextView
+                  android:id="@+id/tvLogAction"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:textColor="@color/shq_crimson"
+                  android:textSize="13sp"
+                  android:textStyle="bold" />
+
+              <TextView
+                  android:id="@+id/tvLogActorTarget"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="2dp"
+                  android:textColor="@color/shq_text_primary"
+                  android:textSize="12sp" />
+
+              <TextView
+                  android:id="@+id/tvLogTimestamp"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="2dp"
+                  android:textColor="@color/shq_text_secondary"
+                  android:textSize="11sp" />
+          </LinearLayout>
+          EOF
+
+          cat << 'EOF' > android/app/src/main/res/layout/dialog_invite_manager.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="wrap_content"
+              android:background="@color/shq_surface"
+              android:orientation="vertical"
+              android:padding="20dp">
+
+              <TextView
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:text="INVITE BROWSER MANAGER"
+                  android:textColor="@color/shq_text_primary"
+                  android:textSize="18sp"
+                  android:textStyle="bold" />
+
+              <TextView
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="4dp"
+                  android:text="Recipient opens link in Chrome/Safari — no app install needed."
+                  android:textColor="@color/shq_text_secondary"
+                  android:textSize="12sp" />
+
+              <RadioGroup
+                  android:id="@+id/rgChannel"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="12dp"
+                  android:orientation="horizontal">
+                  <RadioButton
+                      android:id="@+id/rbEmail"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:checked="true"
+                      android:text="Email"
+                      android:textColor="@color/shq_text_primary" />
+                  <RadioButton
+                      android:id="@+id/rbSms"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginStart="16dp"
+                      android:text="SMS"
+                      android:textColor="@color/shq_text_primary" />
+              </RadioGroup>
+
+              <EditText
+                  android:id="@+id/etRecipientContact"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="8dp"
+                  android:hint="manager@example.com or +15551234567"
+                  android:textColor="@color/shq_text_primary"
+                  android:textColorHint="@color/shq_text_secondary" />
+
+              <TextView
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="12dp"
+                  android:text="Permission Level"
+                  android:textColor="@color/shq_purple_glow"
+                  android:textSize="12sp"
+                  android:textStyle="bold" />
+
+              <Spinner
+                  android:id="@+id/spinnerRole"
+                  android:layout_width="match_parent"
+                  android:layout_height="44dp"
+                  android:layout_marginTop="4dp" />
+
+              <TextView
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="12dp"
+                  android:text="Assign Connected Accounts"
+                  android:textColor="@color/shq_purple_glow"
+                  android:textSize="12sp"
+                  android:textStyle="bold" />
+
+              <LinearLayout
+                  android:id="@+id/containerAccountCheckboxes"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="4dp"
+                  android:orientation="vertical" />
+          </LinearLayout>
+          EOF
+
+          cat << 'EOF' > android/app/src/main/res/layout/dialog_security_warning.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="wrap_content"
+              android:background="@color/shq_surface"
+              android:orientation="vertical"
+              android:padding="20dp">
+
+              <ImageView
+                  android:layout_width="36dp"
+                  android:layout_height="36dp"
+                  android:src="@drawable/ic_shield_warning" />
+
+              <TextView
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="12dp"
+                  android:text="@string/security_warning_exact"
+                  android:textColor="@color/shq_text_primary"
+                  android:textSize="14sp"
+                  android:textStyle="bold" />
+
+              <CheckBox
+                  android:id="@+id/cbConfirmTrusted"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="14dp"
+                  android:text="I confirm I personally know and trust this person and have reviewed their permissions."
+                  android:textColor="@color/shq_crimson" />
+          </LinearLayout>
+          EOF
+
+          cat << 'EOF' > android/app/src/main/java/com/socialhq/app/SocialHQApp.kt
+          package com.socialhq.app
+
+          import android.app.Application
+          import com.socialhq.app.data.SessionManager
+
+          class SocialHQApp : Application() {
+              override fun onCreate() {
+                  super.onCreate()
+                  SessionManager.init(this)
+              }
+          }
+          EOF
+
+          cat << 'EOF' > android/app/src/main/java/com/socialhq/app/data/SessionManager.kt
+          package com.socialhq.app.data
+
+          import android.content.Context
+          import android.content.SharedPreferences
+          import androidx.security.crypto.EncryptedSharedPreferences
+          import androidx.security.crypto.MasterKey
+
+          object SessionManager {
+              private lateinit var prefs: SharedPreferences
+
+              fun init(context: Context) {
+                  val masterKey = MasterKey.Builder(context)
+                      .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                      .build()
+                  prefs = EncryptedSharedPreferences.create(
+                      context,
+                      "socialhq_secure_vault",
+                      masterKey,
+                      EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                      EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+                  )
+              }
+
+              fun saveSession(token: String, displayName: String, email: String) {
+                  prefs.edit()
+                      .putString("jwt_token", token)
+                      .putString("display_name", displayName)
+                      .putString("email", email)
+                      .apply()
+              }
+
+              fun getToken(): String? = prefs.getString("jwt_token", null)
+              fun getDisplayName(): String = prefs.getString("display_name", "Owner") ?: "Owner"
+
+              fun clear() {
+                  prefs.edit().clear().apply()
+              }
+          }
+          EOF
+
+          cat << 'EOF' > android/app/src/main/java/com/socialhq/app/data/Models.kt
+          package com.socialhq.app.data
+
+          import com.google.gson.annotations.SerializedName
+
+          data class AuthRequest(
+              val email: String,
+              val password: String,
+              val displayName: String? = null,
+              val phone: String? = null,
+              val accountType: String = "OWNER"
+          )
+
+          data class UserDto(
+              val id: String,
+              val email: String,
+              val displayName: String,
+              val accountType: String
+          )
+
+          data class AuthResponse(
+              val token: String,
+              val user: UserDto
+          )
+
+          data class PlatformCapability(
+              val profileInfo: Boolean,
+              val analytics: Boolean,
+              val contentPublishing: Boolean,
+              val directMessages: Boolean,
+              val apiNotice: String
+          )
+
+          data class PlatformCatalogItem(
+              val platform: String,
+              val name: String,
+              val configuredOnServer: Boolean,
+              val capabilities: PlatformCapability
+          )
+
+          data class PlatformsResponse(val platforms: List<PlatformCatalogItem>)
+
+          data class ConnectedAccount(
+              val id: String,
+              val platform: String,
+              val handle: String,
+              val status: String,
+              @SerializedName("metrics_snapshot") val metricsSnapshot: Map<String, Any?>?,
+              val capabilities: PlatformCapability?
+          )
+
+          data class AccountsResponse(val accounts: List<ConnectedAccount>)
+          data class OAuthStartRequest(val platform: String)
+          data class OAuthStartResponse(val authorizationUrl: String, val platform: String)
+
+          data class CreateInviteRequest(
+              val recipientContact: String,
+              val deliveryChannel: String,
+              val proposedRole: String,
+              val assignedAccountIds: List<String>,
+              val securityWarningConfirmed: Boolean
+          )
+
+          data class CreateInviteResponse(
+              val inviteUrl: String,
+              val referralCode: String
+          )
+
+          data class InvitationItem(
+              val id: String,
+              @SerializedName("recipient_contact") val recipientContact: String,
+              @SerializedName("referral_code") val referralCode: String,
+              @SerializedName("proposed_role") val proposedRole: String,
+              val status: String,
+              @SerializedName("candidate_name") val candidateName: String?,
+              @SerializedName("candidate_email") val candidateEmail: String?
+          )
+
+          data class InvitationsResponse(val invitations: List<InvitationItem>)
+
+          data class ReviewInviteRequest(
+              val decision: String,
+              val securityWarningConfirmed: Boolean
+          )
+
+          data class TeamMemberItem(
+              val id: String,
+              val role: String,
+              @SerializedName("display_name") val displayName: String,
+              val email: String
+          )
+
+          data class TeamResponse(val members: List<TeamMemberItem>)
+          data class UpdateRoleRequest(val role: String)
+
+          data class AuditLogItem(
+              val id: String,
+              @SerializedName("actor_label") val actorLabel: String,
+              val action: String,
+              @SerializedName("target_resource") val targetResource: String?,
+              @SerializedName("created_at") val createdAt: String
+          )
+
+          data class LogsResponse(val logs: List<AuditLogItem>)
+
+          data class NotificationItem(
+              val id: String,
+              val title: String,
+              val body: String
+          )
+
+          data class NotificationsResponse(val notifications: List<NotificationItem>)
+          EOF
+
+          cat << 'EOF' > android/app/src/main/java/com/socialhq/app/data/ApiService.kt
+          package com.socialhq.app.data
+
+          import com.socialhq.app.BuildConfig
+          import okhttp3.OkHttpClient
+          import retrofit2.Retrofit
+          import retrofit2.converter.gson.GsonConverterFactory
+          import retrofit2.http.*
+
+          interface SocialHQApi {
+              @POST("/api/auth/register")
+              suspend fun register(@Body body: AuthRequest): AuthResponse
+
+              @POST("/api/auth/login")
+              suspend fun login(@Body body: AuthRequest): AuthResponse
+
+              @POST("/api/auth/logout")
+              suspend fun logout(): Map<String, Any>
+
+              @GET("/api/accounts/platforms")
+              suspend fun getPlatforms(): PlatformsResponse
+
+              @GET("/api/accounts")
+              suspend fun getConnectedAccounts(): AccountsResponse
+
+              @POST("/api/accounts/oauth/start")
+              suspend fun startOAuth(@Body body: OAuthStartRequest): OAuthStartResponse
+
+              @POST("/api/accounts/{id}/sync")
+              suspend fun syncAccount(@Path("id") id: String): Map<String, Any>
+
+              @DELETE("/api/accounts/{id}")
+              suspend fun disconnectAccount(@Path("id") id: String): Map<String, Any>
+
+              @POST("/api/invitations")
+              suspend fun createInvitation(@Body body: CreateInviteRequest): CreateInviteResponse
+
+              @GET("/api/invitations")
+              suspend fun getInvitations(): InvitationsResponse
+
+              @POST("/api/invitations/{id}/review")
+              suspend fun reviewInvitation(@Path("id") id: String, @Body body: ReviewInviteRequest): Map<String, Any>
+
+              @GET("/api/team")
+              suspend fun getTeamMembers(): TeamResponse
+
+              @PATCH("/api/team/{id}")
+              suspend fun updateMemberRole(@Path("id") id: String, @Body body: UpdateRoleRequest): Map<String, Any>
+
+              @DELETE("/api/team/{id}")
+              suspend fun revokeMember(@Path("id") id: String): Map<String, Any>
+
+              @GET("/api/logs")
+              suspend fun getAuditLogs(): LogsResponse
+
+              @GET("/api/logs/notifications")
+              suspend fun getNotifications(): NotificationsResponse
+          }
+
+          object ApiClient {
+              val api: SocialHQApi by lazy {
+                  val client = OkHttpClient.Builder()
+                      .addInterceptor { chain ->
+                          val reqBuilder = chain.request().newBuilder()
+                              .addHeader("X-Client-Platform", "ANDROID_APP")
+                          SessionManager.getToken()?.let { token ->
+                              reqBuilder.addHeader("Authorization", "Bearer $token")
+                          }
+                          chain.proceed(reqBuilder.build())
+                      }
+                      .build()
+
+                  Retrofit.Builder()
+                      .baseUrl(BuildConfig.API_BASE_URL)
+                      .client(client)
+                      .addConverterFactory(GsonConverterFactory.create())
+                      .build()
+                      .create(SocialHQApi::class.java)
+              }
+          }
+          EOF
+
+          cat << 'EOF' > android/app/src/main/java/com/socialhq/app/ui/AuthActivity.kt
+          package com.socialhq.app.ui
+
+          import android.content.Intent
+          import android.os.Bundle
+          import android.view.View
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.lifecycle.lifecycleScope
+          import com.socialhq.app.data.ApiClient
+          import com.socialhq.app.data.AuthRequest
+          import com.socialhq.app.data.SessionManager
+          import com.socialhq.app.databinding.ActivityAuthBinding
+          import kotlinx.coroutines.launch
+
+          class AuthActivity : AppCompatActivity() {
+              private lateinit var binding: ActivityAuthBinding
+              private var isRegisterMode = false
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  if (SessionManager.getToken() != null) {
+                      goToMain()
+                      return
+                  }
+                  binding = ActivityAuthBinding.inflate(layoutInflater)
+                  setContentView(binding.root)
+
+                  binding.btnToggleMode.setOnClickListener {
+                      isRegisterMode = !isRegisterMode
+                      binding.layoutDisplayName.visibility = if (isRegisterMode) View.VISIBLE else View.GONE
+                      binding.layoutPhone.visibility = if (isRegisterMode) View.VISIBLE else View.GONE
+                      binding.btnSubmitAuth.text = if (isRegisterMode) "CREATE OWNER ACCOUNT" else "SIGN IN AS OWNER"
+                      binding.btnToggleMode.text = if (isRegisterMode) {
+                          "Already have an Owner account? Sign In"
+                      } else {
+                          "Need an Owner account? Create Account"
+                      }
+                  }
+
+                  binding.btnSubmitAuth.setOnClickListener {
+                      val email = binding.etEmail.text.toString().trim()
+                      val password = binding.etPassword.text.toString()
+                      val name = binding.etDisplayName.text.toString().trim()
+                      val phone = binding.etPhone.text.toString().trim().ifEmpty { null }
+
+                      binding.tvAuthError.text = ""
+                      binding.authProgress.visibility = View.VISIBLE
+                      binding.btnSubmitAuth.isEnabled = false
+
+                      lifecycleScope.launch {
+                          try {
+                              val response = if (isRegisterMode) {
+                                  ApiClient.api.register(AuthRequest(email, password, name, phone, "OWNER"))
+                              } else {
+                                  ApiClient.api.login(AuthRequest(email, password))
+                              }
+                              SessionManager.saveSession(
+                                  response.token,
+                                  response.user.displayName,
+                                  response.user.email
+                              )
+                              goToMain()
+                          } catch (e: Exception) {
+                              binding.tvAuthError.text = "Authentication failed: ${e.message}"
+                          } finally {
+                              binding.authProgress.visibility = View.GONE
+                              binding.btnSubmitAuth.isEnabled = true
+                          }
+                      }
+                  }
+              }
+
+              private fun goToMain() {
+                  startActivity(Intent(this, MainActivity::class.java))
+                  finish()
+              }
+          }
+          EOF
+
+          cat << 'EOF' > android/app/src/main/java/com/socialhq/app/ui/MainActivity.kt
+          package com.socialhq.app.ui
+
+          import android.content.Intent
+          import android.os.Bundle
+          import android.widget.Toast
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.fragment.app.Fragment
+          import com.socialhq.app.R
+          import com.socialhq.app.databinding.ActivityMainBinding
+
+          class MainActivity : AppCompatActivity() {
+              private lateinit var binding: ActivityMainBinding
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  binding = ActivityMainBinding.inflate(layoutInflater)
+                  setContentView(binding.root)
+
+                  if (savedInstanceState == null) {
+                      switchFragment(DashboardFragment())
+                  }
+
+                  binding.bottomNav.setOnItemSelectedListener { item ->
+                      when (item.itemId) {
+                          R.id.nav_dashboard -> switchFragment(DashboardFragment())
+                          R.id.nav_accounts -> switchFragment(AccountsFragment())
+                          R.id.nav_team -> switchFragment(TeamFragment())
+                          R.id.nav_logs -> switchFragment(LogsFragment())
+                          else -> false
+                      }
+                  }
+
+                  handleOAuthDeepLink(intent)
+              }
+
+              override fun onNewIntent(intent: Intent) {
+                  super.onNewIntent(intent)
+                  handleOAuthDeepLink(intent)
+              }
+
+              private fun handleOAuthDeepLink(intent: Intent?) {
+                  val data = intent?.data ?: return
+                  if (data.scheme == "socialhq" && data.host == "oauth-complete") {
+                      val platform = data.getQueryParameter("platform") ?: "Account"
+                      Toast.makeText(this, "$platform connected via official OAuth!", Toast.LENGTH_LONG).show()
+                      binding.bottomNav.selectedItemId = R.id.nav_accounts
+                  }
+              }
+
+              fun navigateToTeam() {
+                  binding.bottomNav.selectedItemId = R.id.nav_team
+              }
+
+              private fun switchFragment(fragment: Fragment): Boolean {
+                  supportFragmentManager.beginTransaction()
+                      .setCustomAnimations(android.R.anim.fade_in, android.R.anim.fade_out)
+                      .replace(R.id.fragmentContainer, fragment)
+                      .commit()
+                  return true
+              }
+          }
+          EOF
+
+          cat << 'EOF' > android/app/src/main/java/com/socialhq/app/ui/DashboardFragment.kt
+          package com.socialhq.app.ui
+
+          import android.content.Intent
+          import android.os.Bundle
+          import android.view.LayoutInflater
+          import android.view.View
+          import android.view.ViewGroup
+          import androidx.fragment.app.Fragment
+          import androidx.lifecycle.lifecycleScope
+          import com.socialhq.app.data.ApiClient
+          import com.socialhq.app.data.SessionManager
+          import com.socialhq.app.databinding.FragmentDashboardBinding
+          import kotlinx.coroutines.launch
+
+          class DashboardFragment : Fragment() {
+              private var _binding: FragmentDashboardBinding? = null
+              private val binding get() = _binding!!
+
+              override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View {
+                  _binding = FragmentDashboardBinding.inflate(inflater, container, false)
+                  return binding.root
+              }
+
+              override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+                  binding.tvWelcomeOwner.text = "COMMAND HUD • ${SessionManager.getDisplayName().uppercase()}"
+
+                  binding.btnQuickInvite.setOnClickListener {
+                      (activity as? MainActivity)?.navigateToTeam()
+                  }
+
+                  binding.btnSignOut.setOnClickListener {
+                      lifecycleScope.launch {
+                          try { ApiClient.api.logout() } catch (_: Exception) {}
+                          SessionManager.clear()
+                          startActivity(Intent(requireContext(), AuthActivity::class.java))
+                          requireActivity().finish()
+                      }
+                  }
+
+                  loadOverview()
+              }
+
+              private fun loadOverview() {
+                  lifecycleScope.launch {
+                      try {
+                          val accounts = ApiClient.api.getConnectedAccounts().accounts
+                          val team = ApiClient.api.getTeamMembers().members
+                          val notifications = ApiClient.api.getNotifications().notifications
+
+                          binding.tvConnectedCount.text = accounts.size.toString()
+                          binding.tvActiveManagersCount.text = team.size.toString()
+                          binding.tvNotificationsFeed.text = if (notifications.isEmpty()) {
+                              "No security alerts or manager requests."
+                          } else {
+                              notifications.joinToString("\n\n") { "• ${it.title}: ${it.body}" }
+                          }
+                      } catch (e: Exception) {
+                          binding.tvNotificationsFeed.text = "Sync status: ${e.message}"
+                      }
+                  }
+              }
+
+              override fun onDestroyView() {
+                  super.onDestroyView()
+                  _binding = null
+              }
+          }
+          EOF
+
+          cat << 'EOF' > android/app/src/main/java/com/socialhq/app/ui/AccountsFragment.kt
+          package com.socialhq.app.ui
+
+          import android.net.Uri
+          import android.os.Bundle
+          import android.view.LayoutInflater
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.Toast
+          import androidx.browser.customtabs.CustomTabsIntent
+          import androidx.fragment.app.Fragment
+          import androidx.lifecycle.lifecycleScope
+          import androidx.recyclerview.widget.LinearLayoutManager
+          import androidx.recyclerview.widget.RecyclerView
+          import com.socialhq.app.data.ApiClient
+          import com.socialhq.app.data.ConnectedAccount
+          import com.socialhq.app.data.OAuthStartRequest
+          import com.socialhq.app.data.PlatformCatalogItem
+          import com.socialhq.app.databinding.FragmentAccountsBinding
+          import com.socialhq.app.databinding.ItemSocialAccountBinding
+          import kotlinx.coroutines.launch
+
+          class AccountsFragment : Fragment() {
+              private var _binding: FragmentAccountsBinding? = null
+              private val binding get() = _binding!!
+
+              override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View {
+                  _binding = FragmentAccountsBinding.inflate(inflater, container, false)
+                  return binding.root
+              }
+
+              override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+                  binding.rvPlatforms.layoutManager = LinearLayoutManager(requireContext())
+                  loadPlatformsAndAccounts()
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  loadPlatformsAndAccounts()
+              }
+
+              private fun loadPlatformsAndAccounts() {
+                  lifecycleScope.launch {
+                      try {
+                          val catalog = ApiClient.api.getPlatforms().platforms
+                          val connected = ApiClient.api.getConnectedAccounts().accounts
+                          binding.rvPlatforms.adapter = PlatformAdapter(catalog, connected)
+                      } catch (e: Exception) {
+                          Toast.makeText(requireContext(), "Error loading platforms: ${e.message}", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+              }
+
+              private fun startOfficialOAuth(platform: String) {
+                  lifecycleScope.launch {
+                      try {
+                          val res = ApiClient.api.startOAuth(OAuthStartRequest(platform))
+                          val customTabs = CustomTabsIntent.Builder().build()
+                          customTabs.launchUrl(requireContext(), Uri.parse(res.authorizationUrl))
+                      } catch (e: Exception) {
+                          Toast.makeText(requireContext(), e.message ?: "OAuth unavailable", Toast.LENGTH_LONG).show()
+                      }
+                  }
+              }
+
+              inner class PlatformAdapter(
+                  private val catalog: List<PlatformCatalogItem>,
+                  private val connectedList: List<ConnectedAccount>
+              ) : RecyclerView.Adapter<PlatformAdapter.VH>() {
+
+                  inner class VH(val itemBinding: ItemSocialAccountBinding) : RecyclerView.ViewHolder(itemBinding.root)
+
+                  override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
+                      val b = ItemSocialAccountBinding.inflate(LayoutInflater.from(parent.context), parent, false)
+                      return VH(b)
+                  }
+
+                  override fun getItemCount(): Int = catalog.size
+
+                  override fun onBindViewHolder(holder: VH, position: Int) {
+                      val item = catalog[position]
+                      val linked = connectedList.find { it.platform == item.platform }
+                      val b = holder.itemBinding
+
+                      b.tvPlatformName.text = item.name
+                      b.tvApiNotice.text = "API Scope: ${item.capabilities.apiNotice}"
+
+                      if (linked != null) {
+                          b.tvConnectionStatus.text = "CONNECTED"
+                          b.tvHandleAndMetrics.text = "${linked.handle} • Metrics: ${linked.metricsSnapshot ?: "{}"}"
+                          b.btnPrimaryAccountAction.text = "SYNC STATS"
+                          b.btnDisconnectAccount.visibility = View.VISIBLE
+
+                          b.btnPrimaryAccountAction.setOnClickListener {
+                              lifecycleScope.launch {
+                                  try {
+                                      ApiClient.api.syncAccount(linked.id)
+                                      Toast.makeText(requireContext(), "${item.name} synced!", Toast.LENGTH_SHORT).show()
+                                      loadPlatformsAndAccounts()
+                                  } catch (e: Exception) {
+                                      Toast.makeText(requireContext(), "Sync failed: ${e.message}", Toast.LENGTH_SHORT).show()
+                                  }
+                              }
+                          }
+
+                          b.btnDisconnectAccount.setOnClickListener {
+                              lifecycleScope.launch {
+                                  try {
+                                      ApiClient.api.disconnectAccount(linked.id)
+                                      loadPlatformsAndAccounts()
+                                  } catch (e: Exception) {
+                                      Toast.makeText(requireContext(), "Disconnect failed: ${e.message}", Toast.LENGTH_SHORT).show()
+                                  }
+                              }
+                          }
+                      } else {
+                          b.tvConnectionStatus.text = "NOT CONNECTED"
+                          b.tvHandleAndMetrics.text = "Official OAuth 2.0 ready"
+                          b.btnPrimaryAccountAction.text = "CONNECT OAUTH"
+                          b.btnDisconnectAccount.visibility = View.GONE
+                          b.btnPrimaryAccountAction.setOnClickListener {
+                              startOfficialOAuth(item.platform)
+                          }
+                      }
+                  }
+              }
+
+              override fun onDestroyView() {
+                  super.onDestroyView()
+                  _binding = null
+              }
+          }
+          EOF
+
+          cat << 'EOF' > android/app/src/main/java/com/socialhq/app/ui/TeamFragment.kt
+          package com.socialhq.app.ui
+
+          import android.app.AlertDialog
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.Context
+          import android.os.Bundle
+          import android.view.LayoutInflater
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.ArrayAdapter
+          import android.widget.CheckBox
+          import android.widget.Toast
+          import androidx.fragment.app.Fragment
+          import androidx.lifecycle.lifecycleScope
+          import androidx.recyclerview.widget.LinearLayoutManager
+          import androidx.recyclerview.widget.RecyclerView
+          import com.socialhq.app.R
+          import com.socialhq.app.data.*
+          import com.socialhq.app.databinding.DialogInviteManagerBinding
+          import com.socialhq.app.databinding.DialogSecurityWarningBinding
+          import com.socialhq.app.databinding.FragmentTeamBinding
+          import com.socialhq.app.databinding.ItemTeamMemberBinding
+          import kotlinx.coroutines.launch
+
+          class TeamFragment : Fragment() {
+              private var _binding: FragmentTeamBinding? = null
+              private val binding get() = _binding!!
+
+              override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View {
+                  _binding = FragmentTeamBinding.inflate(inflater, container, false)
+                  return binding.root
+              }
+
+              override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+                  binding.rvTeam.layoutManager = LinearLayoutManager(requireContext())
+                  binding.btnOpenInviteDialog.setOnClickListener { openInviteDialog() }
+                  loadTeamAndInvites()
+              }
+
+              private fun loadTeamAndInvites() {
+                  lifecycleScope.launch {
+                      try {
+                          val invitations = ApiClient.api.getInvitations().invitations
+                          val members = ApiClient.api.getTeamMembers().members
+                          binding.rvTeam.adapter = TeamAdapter(invitations, members)
+                      } catch (e: Exception) {
+                          Toast.makeText(requireContext(), "Error loading team: ${e.message}", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+              }
+
+              private fun showTrustedPeopleWarning(onConfirmed: () -> Unit) {
+                  val warnBinding = DialogSecurityWarningBinding.inflate(layoutInflater)
+                  AlertDialog.Builder(requireContext())
+                      .setTitle("Trusted People Verification")
+                      .setView(warnBinding.root)
+                      .setPositiveButton("I Confirm & Proceed") { _, _ ->
+                          if (warnBinding.cbConfirmTrusted.isChecked) {
+                              onConfirmed()
+                          } else {
+                              Toast.makeText(requireContext(), "You must check the confirmation box first.", Toast.LENGTH_LONG).show()
+                          }
+                      }
+                      .setNegativeButton("Cancel", null)
+                      .show()
+              }
+
+              private fun openInviteDialog() {
+                  lifecycleScope.launch {
+                      val connectedAccounts = try {
+                          ApiClient.api.getConnectedAccounts().accounts
+                      } catch (_: Exception) {
+                          emptyList()
+                      }
+
+                      val dlgBinding = DialogInviteManagerBinding.inflate(layoutInflater)
+                      val roles = listOf("MANAGER", "ADMIN", "VIEWER")
+                      dlgBinding.spinnerRole.adapter = ArrayAdapter(
+                          requireContext(),
+                          android.R.layout.simple_spinner_dropdown_item,
+                          roles
+                      )
+
+                      val accountCheckboxes = mutableListOf<Pair<String, CheckBox>>()
+                      connectedAccounts.forEach { acc ->
+                          val cb = CheckBox(requireContext()).apply {
+                              text = "${acc.platform} (${acc.handle})"
+                              setTextColor(resources.getColor(R.color.shq_text_primary, null))
+                          }
+                          dlgBinding.containerAccountCheckboxes.addView(cb)
+                          accountCheckboxes.add(acc.id to cb)
+                      }
+
+                      AlertDialog.Builder(requireContext())
+                          .setView(dlgBinding.root)
+                          .setPositiveButton("Generate Secure Invite") { _, _ ->
+                              val contact = dlgBinding.etRecipientContact.text.toString().trim()
+                              val channel = if (dlgBinding.rbEmail.isChecked) "EMAIL" else "SMS"
+                              val role = dlgBinding.spinnerRole.selectedItem.toString()
+                              val selectedIds = accountCheckboxes.filter { it.second.isChecked }.map { it.first }
+
+                              if (contact.isEmpty()) {
+                                  Toast.makeText(requireContext(), "Enter email or phone number.", Toast.LENGTH_SHORT).show()
+                                  return@setPositiveButton
+                              }
+
+                              showTrustedPeopleWarning {
+                                  sendInvitation(contact, channel, role, selectedIds)
+                              }
+                          }
+                          .setNegativeButton("Cancel", null)
+                          .show()
+                  }
+              }
+
+              private fun sendInvitation(contact: String, channel: String, role: String, accountIds: List<String>) {
+                  lifecycleScope.launch {
+                      try {
+                          val res = ApiClient.api.createInvitation(
+                              CreateInviteRequest(
+                                  recipientContact = contact,
+                                  deliveryChannel = channel,
+                                  proposedRole = role,
+                                  assignedAccountIds = accountIds,
+                                  securityWarningConfirmed = true
+                              )
+                          )
+                          val clipboard = requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                          clipboard.setPrimaryClip(ClipData.newPlainText("SocialHQ Invite", res.inviteUrl))
+                          Toast.makeText(
+                              requireContext(),
+                              "Invite sent! Code ${res.referralCode} & link copied to clipboard.",
+                              Toast.LENGTH_LONG
+                          ).show()
+                          loadTeamAndInvites()
+                      } catch (e: Exception) {
+                          Toast.makeText(requireContext(), "Invite error: ${e.message}", Toast.LENGTH_LONG).show()
+                      }
+                  }
+              }
+
+              inner class TeamAdapter(
+                  private val invitations: List<InvitationItem>,
+                  private val members: List<TeamMemberItem>
+              ) : RecyclerView.Adapter<TeamAdapter.VH>() {
+
+                  inner class VH(val itemBinding: ItemTeamMemberBinding) : RecyclerView.ViewHolder(itemBinding.root)
+
+                  override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
+                      val b = ItemTeamMemberBinding.inflate(LayoutInflater.from(parent.context), parent, false)
+                      return VH(b)
+                  }
+
+                  override fun getItemCount(): Int = invitations.size + members.size
+
+                  override fun onBindViewHolder(holder: VH, position: Int) {
+                      val b = holder.itemBinding
+                      if (position < invitations.size) {
+                          val inv = invitations[position]
+                          b.tvMemberTitle.text = "INVITE ${inv.referralCode} • ${inv.proposedRole}"
+                          b.tvMemberSubtitle.text =
+                              "To: ${inv.recipientContact} | Status: ${inv.status}" +
+                              (inv.candidateName?.let { "\nCandidate: $it (${inv.candidateEmail})" } ?: "")
+
+                          if (inv.status == "PENDING_OWNER_APPROVAL") {
+                              b.btnActionOne.visibility = View.VISIBLE
+                              b.btnActionTwo.visibility = View.VISIBLE
+                              b.btnActionOne.text = "APPROVE ACCESS"
+                              b.btnActionTwo.text = "REJECT"
+
+                              b.btnActionOne.setOnClickListener {
+                                  showTrustedPeopleWarning {
+                                      lifecycleScope.launch {
+                                          ApiClient.api.reviewInvitation(
+                                              inv.id,
+                                              ReviewInviteRequest("APPROVE", securityWarningConfirmed = true)
+                                          )
+                                          loadTeamAndInvites()
+                                      }
+                                  }
+                              }
+                              b.btnActionTwo.setOnClickListener {
+                                  lifecycleScope.launch {
+                                      ApiClient.api.reviewInvitation(
+                                          inv.id,
+                                          ReviewInviteRequest("REJECT", securityWarningConfirmed = false)
+                                      )
+                                      loadTeamAndInvites()
+                                  }
+                              }
+                          } else {
+                              b.btnActionOne.visibility = View.GONE
+                              b.btnActionTwo.visibility = View.GONE
+                          }
+                      } else {
+                          val member = members[position - invitations.size]
+                          b.tvMemberTitle.text = "${member.displayName} • ${member.role}"
+                          b.tvMemberSubtitle.text = member.email
+                          b.btnActionOne.visibility = View.VISIBLE
+                          b.btnActionTwo.visibility = View.VISIBLE
+                          b.btnActionOne.text = "CHANGE ROLE"
+                          b.btnActionTwo.text = "REVOKE"
+
+                          b.btnActionOne.setOnClickListener {
+                              val roles = arrayOf("ADMIN", "MANAGER", "VIEWER")
+                              AlertDialog.Builder(requireContext())
+                                  .setTitle("Select New Permission Level")
+                                  .setItems(roles) { _, which ->
+                                      lifecycleScope.launch {
+                                          ApiClient.api.updateMemberRole(member.id, UpdateRoleRequest(roles[which]))
+                                          loadTeamAndInvites()
+                                      }
+                                  }
+                                  .show()
+                          }
+
+                          b.btnActionTwo.setOnClickListener {
+                              lifecycleScope.launch {
+                                  ApiClient.api.revokeMember(member.id)
+                                  Toast.makeText(requireContext(), "Manager access revoked.", Toast.LENGTH_SHORT).show()
+                                  loadTeamAndInvites()
+                              }
+                          }
+                      }
+                  }
+              }
+
+              override fun onDestroyView() {
+                  super.onDestroyView()
+                  _binding = null
+              }
+          }
+          EOF
+
+          cat << 'EOF' > android/app/src/main/java/com/socialhq/app/ui/LogsFragment.kt
+          package com.socialhq.app.ui
+
+          import android.os.Bundle
+          import android.view.LayoutInflater
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.Toast
+          import androidx.fragment.app.Fragment
+          import androidx.lifecycle.lifecycleScope
+          import androidx.recyclerview.widget.LinearLayoutManager
+          import androidx.recyclerview.widget.RecyclerView
+          import com.socialhq.app.data.ApiClient
+          import com.socialhq.app.data.AuditLogItem
+          import com.socialhq.app.databinding.FragmentLogsBinding
+          import com.socialhq.app.databinding.ItemAuditLogBinding
+          import kotlinx.coroutines.launch
+
+          class LogsFragment : Fragment() {
+              private var _binding: FragmentLogsBinding? = null
+              private val binding get() = _binding!!
+
+              override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View {
+                  _binding = FragmentLogsBinding.inflate(inflater, container, false)
+                  return binding.root
+              }
+
+              override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+                  binding.rvAuditLogs.layoutManager = LinearLayoutManager(requireContext())
+                  lifecycleScope.launch {
+                      try {
+                          val logs = ApiClient.api.getAuditLogs().logs
+                          binding.rvAuditLogs.adapter = LogsAdapter(logs)
+                      } catch (e: Exception) {
+                          Toast.makeText(requireContext(), "Failed to load audit logs: ${e.message}", Toast.LENGTH_SHORT).show()
+                      }
+                  }
+              }
+
+              inner class LogsAdapter(private val items: List<AuditLogItem>) : RecyclerView.Adapter<LogsAdapter.VH>() {
+                  inner class VH(val b: ItemAuditLogBinding) : RecyclerView.ViewHolder(b.root)
+
+                  override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
+                      return VH(ItemAuditLogBinding.inflate(LayoutInflater.from(parent.context), parent, false))
+                  }
+
+                  override fun getItemCount(): Int = items.size
+
+                  override fun onBindViewHolder(holder: VH, position: Int) {
+                      val item = items[position]
+                      holder.b.tvLogAction.text = item.action
+                      holder.b.tvLogActorTarget.text = "${item.actorLabel} -> ${item.targetResource ?: "System"}"
+                      holder.b.tvLogTimestamp.text = item.createdAt
+                  }
+              }
+
+              override fun onDestroyView() {
+                  super.onDestroyView()
+                  _binding = null
+              }
+          }
+          EOF
+
+          echo "SocialHQ project successfully generated in ./${PROJECT_DIR}!"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle 8.7
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+
+      - name: Generate Release Keystore
+        working-directory: SocialHQ/android
+        run: |
+          keytool -genkeypair -v \
+            -keystore release.keystore \
+            -alias socialhq \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass socialhq_release_pass \
+            -keypass socialhq_release_pass \
+            -dname "CN=SocialHQ, OU=Engineering, O=SocialHQ, L=Austin, S=TX, C=US"
+          echo "ANDROID_KEYSTORE_PATH=$(pwd)/release.keystore" >> $GITHUB_ENV
+          echo "ANDROID_KEYSTORE_PASSWORD=socialhq_release_pass" >> $GITHUB_ENV
+          echo "ANDROID_KEY_ALIAS=socialhq" >> $GITHUB_ENV
+          echo "ANDROID_KEY_PASSWORD=socialhq_release_pass" >> $GITHUB_ENV
+
+      - name: Compile & Sign SocialHQ.apk
+        working-directory: SocialHQ/android
+        run: |
+          gradle assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk SocialHQ.apk
+
+      - name: Upload Installable SocialHQ.apk Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SocialHQ-APK
+          path: SocialHQ/android/SocialHQ.apk
